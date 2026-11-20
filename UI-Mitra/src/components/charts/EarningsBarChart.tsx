@@ -8,6 +8,7 @@ interface EarningsBarChartProps {
   title?: string;
   data?: ProductTrendItem[];
   loading?: boolean;
+  periodLabel?: string;
 }
 
 const formatIDRCompact = (value: number) => {
@@ -17,9 +18,10 @@ const formatIDRCompact = (value: number) => {
 };
 
 export const EarningsBarChart: React.FC<EarningsBarChartProps> = ({ 
-  title = "Tren Penjualan Produk (6 Bulan Terakhir)", 
+  title = "Tren Penjualan Produk", 
   data = [], 
-  loading = false 
+  loading = false,
+  periodLabel
 }) => {
   const chartData = data.length > 0 ? data : [
     { period: '', name: 'Bulan 1', earnings: 0, sales: 0, gross: 0 },
@@ -104,7 +106,7 @@ export const EarningsBarChart: React.FC<EarningsBarChartProps> = ({
 
       {totalEarningsInPeriod === 0 && !loading && (
         <p className="text-center text-xs text-stone-400 mt-3 bg-stone-50 py-2 rounded-xl border border-stone-200/60">
-          Belum ada riwayat transaksi penjualan pada 6 bulan terakhir.
+          Belum ada riwayat transaksi penjualan pada {periodLabel ? periodLabel.toLowerCase() : 'periode ini'}.
         </p>
       )}
     </div>

@@ -43,7 +43,7 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
             type="text"
             maxLength={60}
             value={metaTitle}
-            onChange={(e) => setMetaTitle(e.target.value)}
+            onChange={(e) => setMetaTitle(e.target.value.slice(0, 60))}
             placeholder={title || 'Judul hasil pencarian...'}
             className={`w-full text-xs px-3 py-2 bg-slate-50 border ${(metaTitle || title).length > 60 ? 'border-rose-300 focus:ring-rose-500' : 'border-slate-200 focus:ring-teal-500'} rounded-lg focus:ring-1 focus:bg-white placeholder:text-slate-300`}
           />
@@ -61,7 +61,7 @@ export const MetadataPanel: React.FC<MetadataPanelProps> = ({
             rows={3}
             maxLength={160}
             value={metaDescription}
-            onChange={(e) => setMetaDescription(e.target.value)}
+            onChange={(e) => setMetaDescription(e.target.value.slice(0, 160))}
             placeholder={excerptFallback(content) || 'Ringkasan 120-160 karakter...'}
             className={`w-full text-xs px-3 py-2 bg-slate-50 border ${(metaDescription || excerptFallback(content)).length > 160 ? 'border-rose-300 focus:ring-rose-500' : 'border-slate-200 focus:ring-teal-500'} rounded-lg focus:ring-1 focus:bg-white resize-none placeholder:text-slate-300`}
           />

@@ -15,7 +15,7 @@ export async function verifyTurnstile(
   if (
     typeof token !== "string" ||
     token.length === 0 ||
-    token.length > 2048 ||
+    token.length > 4096 ||
     expectedHostnames.size === 0
   ) {
     return false;

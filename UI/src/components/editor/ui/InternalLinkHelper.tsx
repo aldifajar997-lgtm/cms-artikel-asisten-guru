@@ -49,7 +49,7 @@ interface InternalLinkHelperProps {
 export function extractInternalLinks(htmlContent: string): DetectedInternalLink[] {
   if (!htmlContent) return [];
   const links: DetectedInternalLink[] = [];
-  const regex = /<a\s+[^>]*?href=["']((?:\/|https?:\/\/(?:www\.)?asisten-guru\.id)[^"']*)["'][^>]*>(.*?)<\/a>/gi;
+  const regex = /<a\s+[^>]*?href=["']((?:\/|https?:\/\/(?:www\.)?(?:asisten-guru\.id|seo\.asisten-guru\.id))[^"']*)["'][^>]*>(.*?)<\/a>/gi;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(htmlContent)) !== null) {
     const href = match[1];
@@ -137,8 +137,8 @@ export const InternalLinkHelper: React.FC<InternalLinkHelperProps> = ({
   const linkedSlugs = useMemo(() => {
     const set = new Set<string>();
     detectedLinks.forEach((link) => {
-      // Ekstraksi slug dari /blog/:slug atau /:slug
-      const match = link.href.match(/(?:\/blog\/|asisten-guru\.id\/blog\/)([a-z0-9-]+)/i);
+      // Ekstraksi slug dari /blog/:slug, /artikel/:slug, atau asisten-guru.id / seo.asisten-guru.id
+      const match = link.href.match(/(?:\/blog\/|\/artikel\/|(?:asisten-guru\.id|seo\.asisten-guru\.id)\/(?:blog|artikel)\/)([a-z0-9-]+)/i);
       if (match && match[1]) {
         set.add(match[1].toLowerCase());
       }
@@ -149,16 +149,16 @@ export const InternalLinkHelper: React.FC<InternalLinkHelperProps> = ({
   // 4. Clipboard copy handlers
   const handleCopyPath = (slug: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    const path = `/blog/${slug}`;
-    navigator.clipboard.writeText(path);
+    const fullUrl = `https://asisten-guru.id/blog/${slug}`;
+    navigator.clipboard.writeText(fullUrl);
     setCopiedType(`path-${slug}`);
-    info(`Path tautan disalin: ${path}`);
+    info(`Tautan asli disalin: ${fullUrl}`);
     setTimeout(() => setCopiedType(null), 2000);
   };
 
   const handleCopyMarkdown = (title: string, slug: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    const md = `[${title}](/blog/${slug})`;
+    const md = `[${title}](https://asisten-guru.id/blog/${slug})`;
     navigator.clipboard.writeText(md);
     setCopiedType(`md-${slug}`);
     info('Format Markdown tautan disalin ke clipboard');
@@ -381,8 +381,8 @@ export const InternalLinkHelper: React.FC<InternalLinkHelperProps> = ({
                           <Check className="w-2.5 h-2.5" /> Terhubung
                         </span>
                       ) : null}
-                      <span className="text-slate-400 font-mono text-[9px] truncate max-w-[140px]">
-                        /blog/{post.slug}
+                      <span className="text-slate-400 font-mono text-[9px] truncate max-w-[170px]" title={`https://asisten-guru.id/blog/${post.slug}`}>
+                        asisten-guru.id/blog/{post.slug}
                       </span>
                     </div>
                   </div>
@@ -470,12 +470,12 @@ export const InternalLinkHelper: React.FC<InternalLinkHelperProps> = ({
                       </button>
                     )}
 
-                    {/* Copy Relative Path */}
+                    {/* Copy Absolute URL */}
                     <button
                       type="button"
                       onClick={(e) => handleCopyPath(post.slug, e)}
                       className="p-1.5 rounded-lg border border-slate-200 text-slate-500 hover:bg-slate-50 hover:text-slate-800 transition-colors cursor-pointer"
-                      title="Salin path relatif: /blog/slug"
+                      title="Salin tautan asli: https://asisten-guru.id/blog/slug"
                     >
                       {copiedType === `path-${post.slug}` ? (
                         <Check className="w-3.5 h-3.5 text-teal-600" />

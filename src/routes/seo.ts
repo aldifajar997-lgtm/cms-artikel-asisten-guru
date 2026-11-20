@@ -5,6 +5,7 @@ import { Bindings, Variables } from '../types'
 import { rateLimit } from '../middlewares/rate-limit'
 import { authMiddleware, requirePermission } from '../middlewares/auth'
 import { getSafeFrontendUrl } from '../utils/url'
+import { getProductsDb, getEligibleSellerIdsJson } from '../utils/products-db'
 
 const seo = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
@@ -42,18 +43,19 @@ seo.get('/sitemap.xml', async (c) => {
   const frontendUrl = escapeXml(getSafeFrontendUrl(c.env.HUB_URL || c.env.FRONTEND_URL))
 
   try {
-    const postCount = await c.env.DB.prepare(
+    const dbPosts = c.env.DB_POSTS || c.env.DB
+    const postCount = await dbPosts.prepare(
       "SELECT COUNT(*) as count FROM posts WHERE status = 'published'"
     ).first<{ count: number }>()
 
-    const productCount = await c.env.DB.prepare(
+    const dbProducts = getProductsDb(c.env)
+    const eligibleSellersJson = await getEligibleSellerIdsJson(c.env)
+    const productCount = await dbProducts.prepare(
       `SELECT COUNT(*) as count 
        FROM products p 
-       JOIN users u ON p.author_id = u.id 
        WHERE p.status = 'published' 
-         AND u.is_active = 1 
-         AND (u.seller_status = 'approved' OR u.id = 'super_admin')`
-    ).first<{ count: number }>()
+         AND p.author_id IN (SELECT value FROM json_each(?))`
+    ).bind(eligibleSellersJson).first<{ count: number }>()
 
     const totalPostPages = Math.max(1, Math.ceil((postCount?.count || 0) / SITEMAP_PAGE_SIZE))
     const totalProductPages = Math.max(1, Math.ceil((productCount?.count || 0) / SITEMAP_PAGE_SIZE))
@@ -76,6 +78,16 @@ seo.get('/sitemap.xml', async (c) => {
     sitemaps += `
   <sitemap>
     <loc>${frontendUrl}/sitemap-taxonomy.xml</loc>
+  </sitemap>`
+
+    sitemaps += `
+  <sitemap>
+    <loc>${frontendUrl}/sitemap-authors.xml</loc>
+  </sitemap>`
+
+    sitemaps += `
+  <sitemap>
+    <loc>https://mitra.asisten-guru.id/sitemap.xml</loc>
   </sitemap>`
 
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -106,7 +118,8 @@ seo.get('/sitemap-posts-*', async (c) => {
   const frontendUrl = escapeXml(getSafeFrontendUrl(c.env.HUB_URL || c.env.FRONTEND_URL))
 
   try {
-    const posts = await c.env.DB.prepare(
+    const dbPosts = c.env.DB_POSTS || c.env.DB
+    const posts = await dbPosts.prepare(
       "SELECT slug, updated_at FROM posts WHERE status = 'published' ORDER BY updated_at DESC LIMIT ? OFFSET ?"
     ).bind(SITEMAP_PAGE_SIZE, offset).all()
 
@@ -154,15 +167,15 @@ seo.get('/sitemap-products-*', async (c) => {
   const origin = new URL(c.req.url).origin
 
   try {
-    const products = await c.env.DB.prepare(
+    const dbProducts = getProductsDb(c.env)
+    const eligibleSellersJson = await getEligibleSellerIdsJson(c.env)
+    const products = await dbProducts.prepare(
       `SELECT p.slug, p.updated_at, p.title, p.cover_image_key, p.cover_image_alt, p.detail_image_1_key, p.detail_image_1_alt, p.detail_image_2_key, p.detail_image_2_alt, p.detail_image_3_key, p.detail_image_3_alt 
        FROM products p 
-       JOIN users u ON p.author_id = u.id 
        WHERE p.status = 'published' 
-         AND u.is_active = 1 
-         AND (u.seller_status = 'approved' OR u.id = 'super_admin') 
+         AND p.author_id IN (SELECT value FROM json_each(?))
        ORDER BY p.updated_at DESC LIMIT ? OFFSET ?`
-    ).bind(SITEMAP_PAGE_SIZE, offset).all()
+    ).bind(eligibleSellersJson, SITEMAP_PAGE_SIZE, offset).all()
 
     let productUrls = ''
 
@@ -192,7 +205,7 @@ seo.get('/sitemap-products-*', async (c) => {
 
       return `
   <url>
-    <loc>${frontendUrl}/toko?item=${escapeXml(product.slug as string)}</loc>${lastmodTag}${imageTags}
+    <loc>${frontendUrl}/toko/produk/${escapeXml(product.slug as string)}</loc>${lastmodTag}${imageTags}
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
   </url>`
@@ -216,25 +229,28 @@ seo.get('/sitemap-taxonomy.xml', async (c) => {
   const frontendUrl = escapeXml(getSafeFrontendUrl(c.env.HUB_URL || c.env.FRONTEND_URL))
 
   try {
-    const categories = await c.env.DB.prepare(
-      "SELECT slug, type FROM categories LIMIT 5000"
-    ).all()
+    const dbPosts = c.env.DB_POSTS || c.env.DB
+    const dbProducts = getProductsDb(c.env)
 
-    const tags = await c.env.DB.prepare(
-      "SELECT slug FROM tags LIMIT 5000"
-    ).all()
+    const [articleCats, productCats, tags, authors, pubSellerRows] = await Promise.all([
+      dbPosts.prepare("SELECT slug, 'article' as type FROM categories LIMIT 5000").all(),
+      dbProducts.prepare("SELECT slug, 'product' as type FROM categories LIMIT 5000").all(),
+      dbPosts.prepare("SELECT slug FROM tags LIMIT 5000").all(),
+      dbPosts.prepare("SELECT DISTINCT author_id as id FROM posts WHERE status = 'published' AND author_id IS NOT NULL LIMIT 5000").all(),
+      dbProducts.prepare("SELECT DISTINCT author_id FROM products WHERE status = 'published' AND author_id IS NOT NULL LIMIT 5000").all<{ author_id: string }>()
+    ])
 
-    const authors = await c.env.DB.prepare(
-      "SELECT DISTINCT u.id FROM users u JOIN posts p ON p.author_id = u.id WHERE p.status = 'published' LIMIT 5000"
-    ).all()
+    const categories = {
+      results: [...(articleCats.results || []), ...(productCats.results || [])]
+    }
+    const pubSellerIdsJson = JSON.stringify((pubSellerRows.results || []).map(r => r.author_id))
 
     const sellers = await c.env.DB.prepare(
       `SELECT DISTINCT u.id, u.store_slug 
        FROM users u 
-       JOIN products p ON p.author_id = u.id 
-       WHERE p.status = 'published' AND u.is_active = 1 AND (u.seller_status = 'approved' OR u.id = 'super_admin') 
+       WHERE u.id IN (SELECT value FROM json_each(?)) AND u.is_active = 1 AND (u.seller_status = 'approved' OR u.id = 'super_admin') 
        LIMIT 5000`
-    ).all()
+    ).bind(pubSellerIdsJson).all()
 
     const categoryUrls = categories.results.map(category => {
       if (category.type === 'product') {
@@ -290,10 +306,94 @@ seo.get('/sitemap-taxonomy.xml', async (c) => {
   }
 })
 
+// --- SUB-SITEMAP: Authors / Penulis Edukasi (Penguatan SEO & GEO) ---
+seo.get('/sitemap-authors.xml', async (c) => {
+  const frontendUrl = escapeXml(getSafeFrontendUrl(c.env.HUB_URL || c.env.FRONTEND_URL))
+
+  try {
+    const dbPosts = c.env.DB_POSTS || c.env.DB
+    const postAuthors = await dbPosts.prepare(
+      "SELECT DISTINCT author_id FROM posts WHERE status = 'published' AND author_id IS NOT NULL"
+    ).all()
+    const authorIds = postAuthors.results.map((r: any) => r.author_id).filter(Boolean)
+
+    let authors: any = { results: [] }
+    if (authorIds.length > 0) {
+      const placeholders = authorIds.map(() => '?').join(',')
+      authors = await c.env.DB.prepare(`
+        SELECT id, updated_at 
+        FROM users 
+        WHERE id IN (${placeholders}) AND is_active = 1 
+        ORDER BY updated_at DESC 
+        LIMIT 5000
+      `).bind(...authorIds).all()
+    }
+
+    const authorUrls = authors.results.map((author: any) => {
+      const lastmod = formatDate(author.updated_at as string)
+      const lastmodTag = lastmod ? `\n    <lastmod>${escapeXml(lastmod)}</lastmod>` : ''
+      return `
+  <url>
+    <loc>${frontendUrl}/blog/penulis/${author.id}</loc>${lastmodTag}
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
+  </url>`
+    }).join('')
+
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${authorUrls}
+</urlset>`
+
+    return c.text(xml, 200, {
+      'Content-Type': 'application/xml',
+      'Cache-Control': 'public, max-age=3600'
+    })
+  } catch {
+    return c.text('', 503, { 'Retry-After': '3600' })
+  }
+})
+
+// --- ROBOTS.TXT: Pembeda Antara Domain Resmi dan Origin Internal *.my.id ---
 seo.get('/robots.txt', (c) => {
+  const host = (c.req.header('host') || '').toLowerCase()
+  const isInternalFetch = c.req.header('x-from-hub') === 'true' || c.req.query('scope') === 'hub'
+  
+  // Proteksi Backend: Jika robots.txt diakses via domain origin *.my.id (bukan internal call dari Hub):
+  // Izinkan perayapan media publik (/api/media/ dan /cdn-cgi/image/) untuk Googlebot, Googlebot-Image, dsb., tapi blokir rute API/admin lainnya
+  if (host.includes('.my.id') && !isInternalFetch) {
+    const mediaAllowedRobots = `User-agent: *
+Allow: /api/media/
+Allow: /cdn-cgi/image/
+Disallow: /api/
+Disallow: /
+
+User-agent: Googlebot
+Allow: /api/media/
+Allow: /cdn-cgi/image/
+Disallow: /api/
+Disallow: /
+
+User-agent: Googlebot-Image
+Allow: /api/media/
+Allow: /cdn-cgi/image/
+Allow: /
+
+User-agent: Bingbot
+Allow: /api/media/
+Allow: /cdn-cgi/image/
+Disallow: /api/
+Disallow: /
+`
+    return c.text(mediaAllowedRobots, 200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'public, max-age=86400'
+    })
+  }
+
   const frontendUrl = getSafeFrontendUrl(c.env.HUB_URL || c.env.FRONTEND_URL)
 
   const content = `User-agent: *
+Allow: /
 Allow: /api/media/
 Allow: /tos
 Allow: /privacy
@@ -302,10 +402,45 @@ Allow: /sitemap.xml
 Allow: /sitemap-posts-*.xml
 Allow: /sitemap-products-*.xml
 Allow: /sitemap-taxonomy.xml
-Sitemap: ${frontendUrl}/sitemap.xml`
+Allow: /sitemap-authors.xml
+
+# Mesin Pencari Konvensional
+User-agent: Googlebot
+Allow: /
+Allow: /api/media/
+Allow: /tos
+Allow: /privacy
+Disallow: /api/
+
+User-agent: Googlebot-Image
+Allow: /
+
+User-agent: Bingbot
+Allow: /
+Allow: /api/media/
+Allow: /tos
+Allow: /privacy
+Disallow: /api/
+
+# Bot Pencarian Generatif AI (GEO - Generative Engine Optimization)
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: Claude-SearchBot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Applebot
+Allow: /
+
+# Sitemap Resmi Ekosistem Asisten Guru
+Sitemap: ${frontendUrl}/sitemap.xml
+Sitemap: https://mitra.asisten-guru.id/sitemap.xml`
 
   return c.text(content, 200, {
-    'Content-Type': 'text/plain',
+    'Content-Type': 'text/plain; charset=utf-8',
     'Cache-Control': 'public, max-age=86400'
   })
 })

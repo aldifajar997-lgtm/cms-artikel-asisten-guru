@@ -2,6 +2,7 @@ import React from 'react';
 import { Palette, Check } from 'lucide-react';
 import { PRESET_THEMES } from '../constants';
 import { StoreAppearanceConfig } from '../../../types';
+import { getMediaUrl } from '../../../utils/mediaUrl';
 
 interface ThemePresetSectionProps {
   currentPreset: string;
@@ -49,12 +50,18 @@ export const ThemePresetSection: React.FC<ThemePresetSectionProps> = ({
 
               <div className="flex items-center gap-1.5 mt-3 pt-2.5 border-t border-stone-100">
                 <div 
-                  className="w-4 h-4 rounded-full border border-black/10 shrink-0" 
-                  style={{ background: item.config.background.value }} 
+                  className="w-4 h-4 rounded-full border border-black/10 shrink-0 bg-cover bg-center" 
+                  style={{ 
+                    backgroundImage: item.config.background.imageUrl ? `url("${getMediaUrl(item.config.background.imageUrl)}")` : undefined,
+                    backgroundColor: item.config.background.value.startsWith('#') ? item.config.background.value : undefined,
+                    background: !item.config.background.imageUrl && !item.config.background.value.startsWith('#') ? item.config.background.value : undefined 
+                  }} 
+                  title="Warna/Gambar Latar Belakang"
                 />
                 <div 
                   className="w-4 h-4 rounded-full border border-black/10 shrink-0" 
                   style={{ background: item.config.button.bgColor }} 
+                  title="Warna Tombol Aksi"
                 />
                 <span className="text-[10px] text-stone-400 font-mono ml-auto">
                   {item.config.typography.fontFamily}

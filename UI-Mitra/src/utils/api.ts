@@ -136,8 +136,8 @@ api.interceptors.response.use(
 );
 
 // Sanitasi Pesan Error Ramah Pengguna (Kepatuhan Mutlak Rule #7: Jangan bocorkan pesan teknis backend)
-export const handleApiError = (error: any): string => {
-  if (error.response) {
+export const handleApiError = (error: any, fallbackMessage?: string): string => {
+  if (error?.response) {
     const status = error.response.status;
     const data = error.response.data;
 
@@ -205,11 +205,11 @@ export const handleApiError = (error: any): string => {
       }
     }
     
-    return 'Terjadi kendala pada sistem. Silakan coba kembali beberapa saat lagi.';
-  } else if (error.request) {
+    return fallbackMessage || 'Terjadi kendala pada sistem. Silakan coba kembali beberapa saat lagi.';
+  } else if (error?.request) {
     return 'Gagal terhubung ke server. Pastikan perangkat Anda terhubung dengan internet.';
   } else {
-    return 'Terjadi kesalahan yang tidak terduga. Silakan coba lagi.';
+    return fallbackMessage || 'Terjadi kesalahan yang tidak terduga. Silakan coba lagi.';
   }
 };
 

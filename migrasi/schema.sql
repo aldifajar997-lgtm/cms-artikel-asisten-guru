@@ -110,6 +110,8 @@ CREATE TABLE posts (
     author_id TEXT REFERENCES users(id) ON DELETE SET NULL,
     category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
     status TEXT DEFAULT 'draft',
+    curation_notes TEXT,
+    version INTEGER DEFAULT 1,
     published_at DATETIME,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -154,6 +156,10 @@ CREATE INDEX idx_posts_status_date ON posts(status, published_at DESC);
 CREATE INDEX idx_posts_status_updated ON posts(status, updated_at DESC);
 CREATE INDEX idx_posts_status_views ON posts(status, view_count DESC);
 CREATE INDEX idx_posts_status_category ON posts(status, category_id, published_at DESC);
+CREATE INDEX idx_posts_author_status ON posts(author_id, status, published_at DESC);
+CREATE INDEX idx_posts_status_created ON posts(status, created_at DESC);
+CREATE INDEX idx_post_tags_tag_id ON post_tags(tag_id, post_id);
+CREATE INDEX idx_media_uploaded_by ON media(uploaded_by, created_at DESC);
 
 -- FULL TEXT SEARCH (FTS5) UNTUK POSTS
 CREATE VIRTUAL TABLE posts_search USING fts5(id UNINDEXED, title, content, excerpt);

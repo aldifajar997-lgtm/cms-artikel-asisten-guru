@@ -170,8 +170,15 @@ export function calculateSEOAnalysis(
     });
   }
 
-  // 6. LSI / Secondary Keywords Semantik (10 Poin)
-  if (secondaryKeywords && secondaryKeywords.length > 0) {
+  // 6. LSI / Secondary Keywords Semantik (10 Poin — Maksimal 5 Kata Kunci)
+  if (secondaryKeywords && secondaryKeywords.length > 5) {
+    checks.push({
+      id: 'kw-lsi',
+      label: `Terlalu Banyak Secondary Keywords (${secondaryKeywords.length}/5)`,
+      status: 'bad',
+      detail: `Terdapat ${secondaryKeywords.length} secondary keywords. Batas maksimal adalah 5 kata kunci turunan agar fokus semantik artikel tetap tajam.`,
+    });
+  } else if (secondaryKeywords && secondaryKeywords.length > 0) {
     let foundLsiCount = 0;
     const rawText = plainText.toLowerCase();
     secondaryKeywords.forEach((lsi) => {

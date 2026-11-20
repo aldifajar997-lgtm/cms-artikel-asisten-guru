@@ -16,9 +16,96 @@ export default {
     const originApiHost = env.ORIGIN_API || "cms.asisten-guru.my.id";
 
     // -------------------------------------------------------------
-    // 1. ROUTING API: Jalur /api/* diteruskan ke Backend CMS
+    // 0. PROTEKSI ANTI-INDEXING & 301 REDIRECT DOMAIN LAMA *.my.id
+    // Menjamin Google & Bing tidak pernah mengindeks mitra.asisten-guru.my.id
     // -------------------------------------------------------------
-    if (url.pathname.startsWith('/api/') || url.pathname === '/api') {
+    const incomingHost = (request.headers.get('Host') || url.hostname).toLowerCase();
+    if (incomingHost.includes('mitra.asisten-guru.my.id')) {
+      if (url.pathname.toLowerCase() === '/robots.txt') {
+        return new Response("User-agent: *\nDisallow: /\n", {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'X-Robots-Tag': 'noindex, nofollow, noarchive',
+            'Cache-Control': 'public, max-age=86400'
+          }
+        });
+      }
+      url.hostname = 'mitra.asisten-guru.id';
+      url.protocol = 'https:';
+      return new Response(null, {
+        status: 301,
+        headers: {
+          'Location': url.toString(),
+          'X-Robots-Tag': 'noindex, nofollow, noarchive',
+          'Cache-Control': 'public, max-age=86400'
+        }
+      });
+    }
+
+    // -------------------------------------------------------------
+    // 0.1 ROUTING SITEMAP.XML & ROBOTS.TXT (CRAWLER & SEO SYNC)
+    // -------------------------------------------------------------
+    if (url.pathname.toLowerCase() === '/robots.txt' && (request.method === 'GET' || request.method === 'HEAD')) {
+      const robotsUrl = new URL('/robots.txt', `https://${originUiHost}`);
+      const robotsRes = await fetch(robotsUrl.toString(), {
+        headers: { 'Host': originUiHost, 'X-Forwarded-Host': url.host }
+      });
+      const headers = new Headers(robotsRes.headers);
+      headers.set('Content-Type', 'text/plain; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=86400');
+      return new Response(robotsRes.body, { status: 200, headers });
+    }
+
+    if (url.pathname.toLowerCase() === '/sitemap.xml' && (request.method === 'GET' || request.method === 'HEAD')) {
+      const sitemapUrl = new URL('/sitemap.xml', `https://${originUiHost}`);
+      const sitemapRes = await fetch(sitemapUrl.toString(), {
+        headers: { 'Host': originUiHost, 'X-Forwarded-Host': url.host }
+      });
+      const headers = new Headers(sitemapRes.headers);
+      headers.set('Content-Type', 'application/xml; charset=utf-8');
+      headers.set('Cache-Control', 'public, max-age=3600, s-maxage=86400');
+      headers.set('Link', '<https://mitra.asisten-guru.id/sitemap.xml>; rel="canonical"');
+      return new Response(sitemapRes.body, { status: 200, headers });
+    }
+
+    // -------------------------------------------------------------
+    // 0.2 ANTI-KANIBALISME SEO: Redirect 301 artikel/toko ke Hub Utama
+    // Menjamin seluruh otoritas ranking artikel & toko mutlak di https://asisten-guru.id
+    // -------------------------------------------------------------
+    if (url.pathname.startsWith('/blog') || url.pathname.startsWith('/toko')) {
+      const canonicalHubUrl = new URL(url.pathname + url.search, 'https://asisten-guru.id');
+      return Response.redirect(canonicalHubUrl.toString(), 301);
+    }
+
+    // -------------------------------------------------------------
+    // 1. ROUTING API, MCP & OAUTH DISCOVERY: Diteruskan ke Backend CMS
+    // -------------------------------------------------------------
+    const isMcpRoute =
+      url.pathname === '/mcp' ||
+      url.pathname.startsWith('/mcp/');
+
+    // Proteksi Jalur /mcp dari Akses Browser Web:
+    // Jalur /mcp adalah endpoint protokol mesin AI, bukan halaman web.
+    // Jika dibuka langsung di browser (HTTP GET dengan Accept text/html),
+    // alihkan (302 Redirect) ke halaman utama (/) agar URL /mcp tidak terbuka di browser.
+    const acceptHeader = (request.headers.get('accept') || '').toLowerCase();
+    const isBrowserHtmlNav =
+      request.method === 'GET' &&
+      acceptHeader.includes('text/html') &&
+      !acceptHeader.includes('text/event-stream');
+
+    if (isMcpRoute && isBrowserHtmlNav) {
+      return Response.redirect(`https://${url.host}/`, 302);
+    }
+
+    const isBackendRoute =
+      url.pathname.startsWith('/api/') ||
+      url.pathname === '/api' ||
+      isMcpRoute ||
+      url.pathname.startsWith('/.well-known/');
+
+    if (isBackendRoute) {
       const targetApiUrl = new URL(request.url);
       targetApiUrl.protocol = 'https:';
       targetApiUrl.host = originApiHost;

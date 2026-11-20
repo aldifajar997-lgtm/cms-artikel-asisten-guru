@@ -7,6 +7,7 @@ import { authMiddleware } from '../middlewares/auth'
 import { rateLimit } from '../middlewares/rate-limit'
 import { SELLER_TERMS_MARKDOWN } from '../data/seller-terms'
 import { SELLER_PRIVACY_MARKDOWN } from '../data/seller-privacy'
+import { WRITER_TERMS_MARKDOWN } from '../data/writer-terms'
 import { renderLegalHtmlPage, LegalDocumentData } from '../utils/legal-html-template'
 
 const legal = new Hono<{ Bindings: Bindings; Variables: Variables }>()
@@ -39,6 +40,9 @@ export const ensureLegalDocumentSeeded = async (db: D1Database, id: string): Pro
   } else if (id === 'seller_privacy') {
     defaultTitle = 'Kebijakan Privasi & Perlindungan Data Sensitif Kemitraan Kreator'
     defaultContent = SELLER_PRIVACY_MARKDOWN
+  } else if (id === 'writer_terms') {
+    defaultTitle = 'Syarat dan Ketentuan Kontributor Penulis Asisten Guru'
+    defaultContent = WRITER_TERMS_MARKDOWN
   } else {
     defaultTitle = 'Dokumen Legal Platform'
     defaultContent = '# Dokumen Legal Platform\n\nNaskah dokumen resmi belum tersedia atau sedang dalam penyesuaian.'
@@ -68,11 +72,17 @@ export const ensureLegalDocumentSeeded = async (db: D1Database, id: string): Pro
 export const purgeLegalCache = async (env: Bindings, docId: string) => {
   const keys = [
     'cache:terms_seller',
+    'cache:terms_writer',
     'cache:legal_html:seller_terms',
     'cache:legal_html:seller_privacy',
-    `cache:legal_html:${docId}`
+    'cache:legal_html:writer_terms',
+    `cache:legal_html:${docId}`,
+    'cache:legal_json:seller_terms',
+    'cache:legal_json:seller_privacy',
+    'cache:legal_json:writer_terms',
+    `cache:legal_json:${docId}`
   ]
-  await Promise.all(keys.map(k => env.KV.delete(k).catch(() => {})))
+  await Promise.all(Array.from(new Set(keys)).map(k => env.KV.delete(k).catch(() => {})))
 }
 
 // Helper: Halaman Error Ramah Awam (Aturan User #7)
@@ -184,7 +194,8 @@ export const renderLegalDocumentResponse = async (
   try {
     const doc = await ensureLegalDocumentSeeded(c.env.DB, docId)
 
-    const portalUrl = 'https://mitra.asisten-guru.id'
+    const isWriter = docId === 'writer_terms'
+    const portalUrl = isWriter ? 'https://seo.asisten-guru.id' : 'https://mitra.asisten-guru.id'
     const canonicalUrl = `${portalUrl}${canonicalPath}`
 
     const html = renderLegalHtmlPage({
@@ -217,16 +228,28 @@ export const renderLegalDocumentResponse = async (
 // =========================================================================
 
 // --- A. GET /api/legal/public/:id ---
-// Mengambil data dokumen legal dalam format JSON (Publik, Rate Limited)
+// Mengambil data dokumen legal dalam format JSON (Publik, Rate Limited, KV Cached)
 legal.get('/public/:id', rateLimit(100, 60, 'legal_public_json'), async (c) => {
   const id = c.req.param('id')
   if (!id) {
     return c.json({ error: 'ID dokumen tidak valid', message: 'ID dokumen legal diperlukan.' }, 400)
   }
 
+  const cacheKey = `cache:legal_json:${id}`
+  try {
+    const cachedPayload = await c.env.KV.get(cacheKey, 'json')
+    if (cachedPayload) {
+      return c.json(cachedPayload, 200, {
+        'Cache-Control': 'public, max-age=1800, s-maxage=86400'
+      })
+    }
+  } catch {
+    // Lanjut ke D1 jika KV gagal dibaca
+  }
+
   try {
     const doc = await ensureLegalDocumentSeeded(c.env.DB, id)
-    return c.json({
+    const responseBody = {
       data: {
         id: doc.id,
         title: doc.title,
@@ -234,7 +257,9 @@ legal.get('/public/:id', rateLimit(100, 60, 'legal_public_json'), async (c) => {
         version: doc.version,
         updated_at: doc.updated_at
       }
-    }, 200, {
+    }
+    c.executionCtx.waitUntil(c.env.KV.put(cacheKey, JSON.stringify(responseBody), { expirationTtl: 86400 }).catch(() => {}))
+    return c.json(responseBody, 200, {
       'Cache-Control': 'public, max-age=1800, s-maxage=86400'
     })
   } catch (err) {
@@ -269,9 +294,10 @@ legal.get('/admin/documents', authMiddleware, rateLimit(60, 60, 'legal_admin_lis
   const user = c.get('user')
   verifySuperAdmin(user)
 
-  // Pastikan kedua dokumen default sudah ter-seed
+  // Pastikan seluruh dokumen default sudah ter-seed
   await ensureLegalDocumentSeeded(c.env.DB, 'seller_terms')
   await ensureLegalDocumentSeeded(c.env.DB, 'seller_privacy')
+  await ensureLegalDocumentSeeded(c.env.DB, 'writer_terms')
 
   const docs = await c.env.DB.prepare(`
     SELECT ld.id, ld.title, ld.content, ld.version, ld.is_published, ld.updated_at,

@@ -1,8 +1,36 @@
 import React, { useState, useEffect } from 'react';
-import { CreditCard, DollarSign, Percent, TrendingUp, Plus, Settings, AlertCircle, History, User, Landmark, CheckCircle, XCircle, Copy, Check, ShieldCheck, HelpCircle } from 'lucide-react';
+import { CreditCard, DollarSign, Percent, TrendingUp, Plus, Settings, AlertCircle, History, User, Landmark, CheckCircle, XCircle, Copy, Check, ShieldCheck, HelpCircle, Sparkles, Trash2, Calendar, Search, Store, ChevronDown, Loader2 } from 'lucide-react';
 import api from '../utils/api';
 import { useToast } from '../context/ToastContext';
 import { formatDateTime } from '../utils/dateFormatter';
+
+interface RegisteredSeller {
+  id: string;
+  name: string | null;
+  email: string;
+  store_name: string | null;
+  store_slug: string | null;
+  seller_status: string;
+  created_at: string;
+}
+
+interface SellerFeeOverride {
+  id: string;
+  seller_id: string;
+  seller_name: string;
+  seller_email: string;
+  fee_bps: number;
+  min_fee: number | null;
+  max_fee: number | null;
+  waive_disbursement_fee: number;
+  valid_from: string;
+  valid_until: string | null;
+  status: 'active' | 'suspended';
+  label: string;
+  internal_notes: string | null;
+  set_by_name: string | null;
+  created_at: string;
+}
 
 interface FeeConfig {
   id: string;
@@ -53,6 +81,7 @@ interface WithdrawalRequest {
   admin_note: string | null;
   transfer_receipt_url: string | null;
   processed_by_name: string | null;
+  waive_disbursement_fee?: number;
 }
 
 interface AdminComplaint {
@@ -110,6 +139,26 @@ export const EarningsAdminPanel: React.FC = () => {
   const [newNote, setNewNote] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
 
+  // States - Fee Override Khusus Mitra (0%, 1%, Custom %)
+  const [feeOverrides, setFeeOverrides] = useState<SellerFeeOverride[]>([]);
+  const [loadingOverrides, setLoadingOverrides] = useState(false);
+  const [showAddOverrideModal, setShowAddOverrideModal] = useState(false);
+  const [overrideSellerId, setOverrideSellerId] = useState('');
+  const [isManualSellerInput, setIsManualSellerInput] = useState(false);
+  const [registeredSellers, setRegisteredSellers] = useState<RegisteredSeller[]>([]);
+  const [loadingSellers, setLoadingSellers] = useState(false);
+  const [sellerSearchQuery, setSellerSearchQuery] = useState('');
+  const [isSellerDropdownOpen, setIsSellerDropdownOpen] = useState(false);
+  const [overrideFeePercent, setOverrideFeePercent] = useState('0');
+  const [overrideMinFee, setOverrideMinFee] = useState('');
+  const [overrideMaxFee, setOverrideMaxFee] = useState('');
+  const [overrideWaiveBankFee, setOverrideWaiveBankFee] = useState(false);
+  const [overrideValidFrom, setOverrideValidFrom] = useState('');
+  const [overrideValidUntil, setOverrideValidUntil] = useState('');
+  const [overrideLabel, setOverrideLabel] = useState('');
+  const [overrideNotes, setOverrideNotes] = useState('');
+  const [submittingOverride, setSubmittingOverride] = useState(false);
+
   // Form states - Withdrawals Action
   const [selectedWithdrawal, setSelectedWithdrawal] = useState<WithdrawalRequest | null>(null);
   const [withdrawAction, setWithdrawAction] = useState<'completed' | 'rejected' | null>(null);
@@ -130,7 +179,12 @@ export const EarningsAdminPanel: React.FC = () => {
 
   useEffect(() => {
     if (activeTab === 'overview') fetchOverview();
-    else if (activeTab === 'fee-config') fetchFeeConfigs();
+    else if (activeTab === 'fee-config') {
+      fetchFeeConfigs();
+      fetchFeeOverrides();
+      fetchRegisteredSellers();
+      if (sellers.length === 0) fetchOverview();
+    }
     else if (activeTab === 'withdrawals') fetchWithdrawals();
     else if (activeTab === 'complaints') fetchComplaints();
   }, [activeTab]);
@@ -182,6 +236,178 @@ export const EarningsAdminPanel: React.FC = () => {
       showError('Gagal memuat konfigurasi fee.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const fetchFeeOverrides = async () => {
+    setLoadingOverrides(true);
+    try {
+      const res = await api.get('/earnings/admin/fee-overrides');
+      if (res.data?.data) {
+        setFeeOverrides(res.data.data);
+      }
+    } catch (err: any) {
+      console.error('Failed to fetch fee overrides', err);
+    } finally {
+      setLoadingOverrides(false);
+    }
+  };
+
+  const fetchRegisteredSellers = async () => {
+    setLoadingSellers(true);
+    try {
+      const res = await api.get('/earnings/admin/sellers');
+      if (res.data?.data) {
+        setRegisteredSellers(res.data.data);
+      }
+    } catch (err: any) {
+      console.error('Failed to fetch registered sellers from D1', err);
+    } finally {
+      setLoadingSellers(false);
+    }
+  };
+
+  const getCurrentLocalDateTimeString = () => {
+    const now = new Date();
+    now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
+    return now.toISOString().slice(0, 16);
+  };
+
+  const getFutureLocalDateTimeString = (days: number) => {
+    const future = new Date();
+    future.setDate(future.getDate() + days);
+    future.setHours(23, 59, 59, 999);
+    future.setMinutes(future.getMinutes() - future.getTimezoneOffset());
+    return future.toISOString().slice(0, 16);
+  };
+
+  const safeFormatDate = (dateString: string | null | undefined) => {
+    if (!dateString) return '-';
+    // Normalisasi string SQLite "YYYY-MM-DD HH:MM:SS" ke format UTC ISO agar tidak salah tafsir zona waktu di browser
+    const normalized = (dateString.includes(' ') && !dateString.includes('T') && !dateString.endsWith('Z'))
+      ? dateString.replace(' ', 'T') + 'Z'
+      : dateString;
+    return formatDate(normalized);
+  };
+
+  const handleOpenAddOverrideModal = () => {
+    if (!showAddOverrideModal) {
+      if (!overrideValidFrom) {
+        setOverrideValidFrom(getCurrentLocalDateTimeString());
+      }
+      if (registeredSellers.length === 0) {
+        fetchRegisteredSellers();
+      }
+    }
+    setShowAddOverrideModal(!showAddOverrideModal);
+  };
+
+  const handleAddOverride = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!overrideSellerId) {
+      showError('Pilih mitra (seller) terlebih dahulu.');
+      return;
+    }
+    if (!overrideValidFrom) {
+      showError('Tentukan waktu mulai berlaku kebijakan komisi.');
+      return;
+    }
+
+    const fromDateObj = new Date(overrideValidFrom);
+    if (isNaN(fromDateObj.getTime())) {
+      showError('Format waktu mulai berlaku tidak valid.');
+      return;
+    }
+
+    let untilIso: string | null = null;
+    if (overrideValidUntil && overrideValidUntil.trim() !== '') {
+      const untilDateObj = new Date(overrideValidUntil);
+      if (isNaN(untilDateObj.getTime())) {
+        showError('Format waktu selesai promo tidak valid.');
+        return;
+      }
+
+      // Presisi Waktu Mutlak: Jika input menit (cth: 23:59:00),
+      // set detik ke 59 agar seluruh detik pada menit tersebut tercakup tanpa celah 59 detik.
+      if (untilDateObj.getSeconds() === 0) {
+        untilDateObj.setSeconds(59, 999);
+      }
+
+      if (untilDateObj.getTime() <= fromDateObj.getTime()) {
+        showError('Waktu selesai promo harus lebih lambat dari waktu mulai.');
+        return;
+      }
+
+      untilIso = untilDateObj.toISOString();
+    }
+
+    const parsedFee = parseFloat(overrideFeePercent);
+    if (isNaN(parsedFee) || parsedFee < 0 || parsedFee > 100) {
+      showError('Persentase komisi platform harus berupa angka antara 0% hingga 100%.');
+      return;
+    }
+
+    setSubmittingOverride(true);
+    try {
+      const feeBps = Math.round(parsedFee * 100);
+      const payload = {
+        seller_id: overrideSellerId.trim(),
+        fee_bps: feeBps,
+        min_fee: feeBps === 0 ? null : (overrideMinFee ? parseInt(overrideMinFee, 10) : null),
+        max_fee: feeBps === 0 ? null : (overrideMaxFee ? parseInt(overrideMaxFee, 10) : null),
+        waive_disbursement_fee: overrideWaiveBankFee,
+        valid_from: fromDateObj.toISOString(),
+        valid_until: untilIso,
+        label: overrideLabel.trim() || `Skema Khusus ${overrideFeePercent}% Fee`,
+        internal_notes: overrideNotes.trim() || undefined
+      };
+
+      const res = await api.post('/earnings/admin/fee-overrides', payload);
+      success(res.data?.message || 'Kebijakan komisi khusus mitra berhasil diterapkan.');
+      setShowAddOverrideModal(false);
+      // Reset form
+      setOverrideSellerId('');
+      setSellerSearchQuery('');
+      setIsSellerDropdownOpen(false);
+      setIsManualSellerInput(false);
+      setOverrideFeePercent('0');
+      setOverrideMinFee('');
+      setOverrideMaxFee('');
+      setOverrideWaiveBankFee(false);
+      setOverrideValidFrom('');
+      setOverrideValidUntil('');
+      setOverrideLabel('');
+      setOverrideNotes('');
+      fetchFeeOverrides();
+    } catch (err: any) {
+      console.error('Add fee override error', err);
+      showError(err.response?.data?.message || 'Gagal menyimpan kebijakan potongan komisi khusus.');
+    } finally {
+      setSubmittingOverride(false);
+    }
+  };
+
+  const handleToggleOverrideStatus = async (id: string, currentStatus: 'active' | 'suspended') => {
+    const nextStatus = currentStatus === 'active' ? 'suspended' : 'active';
+    try {
+      const res = await api.patch(`/earnings/admin/fee-overrides/${id}/status`, { status: nextStatus });
+      success(res.data?.message || 'Status kebijakan komisi berhasil diubah.');
+      fetchFeeOverrides();
+    } catch (err: any) {
+      showError(err.response?.data?.message || 'Gagal mengubah status kebijakan komisi.');
+    }
+  };
+
+  const handleDeleteOverride = async (id: string) => {
+    if (!window.confirm('Apakah Anda yakin ingin menghapus kebijakan komisi khusus ini? Transaksi masa lalu yang sudah terkunci di ledger tetap aman dan tidak akan terpengaruh.')) {
+      return;
+    }
+    try {
+      const res = await api.delete(`/earnings/admin/fee-overrides/${id}`);
+      success(res.data?.message || 'Kebijakan komisi khusus berhasil dihapus.');
+      fetchFeeOverrides();
+    } catch (err: any) {
+      showError(err.response?.data?.message || 'Gagal menghapus kebijakan komisi.');
     }
   };
 
@@ -774,6 +1000,543 @@ export const EarningsAdminPanel: React.FC = () => {
               </table>
             </div>
           </div>
+
+          {/* ============================================================ */}
+          {/* Sub-Bagian: Skema Potongan Khusus Mitra (0%, 1%, Custom %) */}
+          {/* ============================================================ */}
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm space-y-4">
+            <div className="p-5 border-b border-slate-200 bg-gradient-to-r from-teal-50/60 via-white to-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h4 className="font-bold text-slate-800 text-base flex items-center gap-2">
+                  <Sparkles className="w-5 h-5 text-amber-500" />
+                  Skema Potongan Khusus Mitra (0%, 1%, Custom %)
+                </h4>
+                <p className="text-xs text-slate-500 mt-1">
+                  Atur persentase komisi khusus untuk mitra tertentu selama rentang waktu yang presisi. Nilai komisi dikunci langsung di ledger saat transaksi terjadi sehingga saldo penarikan (withdrawal) dijamin akurat 100%.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleOpenAddOverrideModal}
+                className="px-4 py-2 bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-700 hover:to-emerald-700 text-white font-bold text-xs rounded-xl shadow-sm flex items-center gap-2 shrink-0 self-start sm:self-auto"
+              >
+                <Plus className="w-4 h-4" />
+                {showAddOverrideModal ? 'Tutup Formulir' : 'Tambah Kebijakan Khusus'}
+              </button>
+            </div>
+
+            {/* Formulir Tambah Override */}
+            {showAddOverrideModal && (
+              <div className="p-5 bg-slate-50 border-b border-slate-200 animate-in fade-in duration-200">
+                <form onSubmit={handleAddOverride} className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h5 className="font-bold text-sm text-slate-800 flex items-center gap-2">
+                      <Settings className="w-4 h-4 text-teal-600" /> Form Kebijakan Khusus Mitra
+                    </h5>
+                    <span className="text-[11px] text-teal-700 font-semibold bg-teal-50 px-2.5 py-0.5 rounded-full border border-teal-200">
+                      Bisa diatur 0%, 1%, 2.5%, dll.
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    {/* Pilih Mitra */}
+                    <div className="relative">
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                          <Store className="w-3.5 h-3.5 text-teal-600" />
+                          Pilih Mitra (Seller) <span className="text-rose-500">*</span>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsManualSellerInput(!isManualSellerInput);
+                            setOverrideSellerId('');
+                            setSellerSearchQuery('');
+                            setIsSellerDropdownOpen(false);
+                          }}
+                          className="text-[11px] font-medium text-teal-600 hover:text-teal-700 hover:underline"
+                        >
+                          {isManualSellerInput ? '← Pilih dari Database Mitra D1' : '+ Input ID Manual'}
+                        </button>
+                      </div>
+
+                      {isManualSellerInput ? (
+                        <div>
+                          <input
+                            type="text"
+                            required
+                            placeholder="Masukkan User ID Mitra (cth: 2d2d429b-...)"
+                            value={overrideSellerId}
+                            onChange={(e) => setOverrideSellerId(e.target.value)}
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white font-medium focus:ring-2 focus:ring-teal-500"
+                          />
+                          <p className="text-[11px] text-slate-500 mt-1">
+                            Mode input manual ID mitra langsung.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="relative">
+                          {/* Search / Select Container */}
+                          <div className="relative">
+                            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <input
+                              type="text"
+                              placeholder={
+                                loadingSellers
+                                  ? 'Memuat data seller dari D1...'
+                                  : registeredSellers.length > 0
+                                  ? `Ketik nama, toko, atau email (${registeredSellers.length} mitra terdaftar)...`
+                                  : 'Memuat data mitra...'
+                              }
+                              value={sellerSearchQuery}
+                              onChange={(e) => {
+                                setSellerSearchQuery(e.target.value);
+                                setIsSellerDropdownOpen(true);
+                              }}
+                              onFocus={() => {
+                                setIsSellerDropdownOpen(true);
+                                if (registeredSellers.length === 0) fetchRegisteredSellers();
+                              }}
+                              className="w-full pl-9 pr-8 py-2 border border-slate-300 rounded-lg text-sm bg-white font-medium focus:ring-2 focus:ring-teal-500"
+                            />
+                            {loadingSellers ? (
+                              <Loader2 className="w-4 h-4 text-teal-600 animate-spin absolute right-3 top-1/2 -translate-y-1/2" />
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setIsSellerDropdownOpen(!isSellerDropdownOpen)}
+                                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1"
+                              >
+                                <ChevronDown className={`w-4 h-4 transition-transform ${isSellerDropdownOpen ? 'rotate-180' : ''}`} />
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Selected Seller Preview Card */}
+                          {overrideSellerId && (
+                            <div className="mt-1.5 p-2.5 bg-gradient-to-r from-teal-50 to-emerald-50 border border-teal-200 rounded-lg flex items-center justify-between text-xs animate-in fade-in">
+                              <div className="flex items-center gap-2.5 overflow-hidden">
+                                <div className="w-7 h-7 rounded-full bg-teal-600 text-white font-bold flex items-center justify-center text-xs shrink-0 shadow-sm">
+                                  {registeredSellers.find(s => s.id === overrideSellerId)?.name?.charAt(0).toUpperCase() || 'M'}
+                                </div>
+                                <div className="truncate">
+                                  <div className="font-bold text-teal-950 flex items-center gap-1.5">
+                                    <span>{registeredSellers.find(s => s.id === overrideSellerId)?.name || 'Mitra'}</span>
+                                    {registeredSellers.find(s => s.id === overrideSellerId)?.store_name && (
+                                      <span className="text-[10px] bg-teal-100 text-teal-800 font-semibold px-1.5 py-0.2 rounded">
+                                        Toko: {registeredSellers.find(s => s.id === overrideSellerId)?.store_name}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-teal-700 text-[11px] truncate">
+                                    {registeredSellers.find(s => s.id === overrideSellerId)?.email} · <span className="font-mono text-[10px] text-teal-600">{overrideSellerId.slice(0, 8)}...</span>
+                                  </div>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setOverrideSellerId('');
+                                  setSellerSearchQuery('');
+                                }}
+                                className="text-slate-400 hover:text-rose-600 p-1 shrink-0 ml-2 rounded hover:bg-white/60 transition-colors"
+                                title="Batal pilih / Ganti mitra"
+                              >
+                                <XCircle className="w-4 h-4" />
+                              </button>
+                            </div>
+                          )}
+
+                          {/* Dropdown Backdrop */}
+                          {isSellerDropdownOpen && (
+                            <div
+                              className="fixed inset-0 z-20"
+                              onClick={() => setIsSellerDropdownOpen(false)}
+                            />
+                          )}
+
+                          {/* Dropdown Options */}
+                          {isSellerDropdownOpen && (
+                            <div className="absolute z-30 left-0 right-0 mt-1 max-h-64 overflow-y-auto bg-white border border-slate-200 rounded-xl shadow-2xl divide-y divide-slate-100 animate-in fade-in duration-150">
+                              <div className="p-2 bg-slate-50 text-[11px] font-semibold text-slate-500 flex items-center justify-between sticky top-0 z-10 border-b border-slate-100">
+                                <span>Pilih Mitra dari Database D1 ({registeredSellers.length})</span>
+                                {loadingSellers && <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-600" />}
+                              </div>
+                              {loadingSellers ? (
+                                <div className="p-4 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+                                  <Loader2 className="w-4 h-4 animate-spin text-teal-600" />
+                                  Mengambil data seller dari database D1...
+                                </div>
+                              ) : (
+                                registeredSellers.filter(s => {
+                                  if (!sellerSearchQuery) return true;
+                                  const q = sellerSearchQuery.toLowerCase();
+                                  return (
+                                    (s.name && s.name.toLowerCase().includes(q)) ||
+                                    (s.email && s.email.toLowerCase().includes(q)) ||
+                                    (s.store_name && s.store_name.toLowerCase().includes(q)) ||
+                                    (s.id && s.id.toLowerCase().includes(q))
+                                  );
+                                }).length === 0 ? (
+                                  <div className="p-4 text-center text-xs text-slate-500">
+                                    {sellerSearchQuery ? 'Tidak ada mitra yang cocok dengan pencarian.' : 'Tidak ada mitra terdaftar di sistem.'}
+                                  </div>
+                                ) : (
+                                  registeredSellers.filter(s => {
+                                    if (!sellerSearchQuery) return true;
+                                    const q = sellerSearchQuery.toLowerCase();
+                                    return (
+                                      (s.name && s.name.toLowerCase().includes(q)) ||
+                                      (s.email && s.email.toLowerCase().includes(q)) ||
+                                      (s.store_name && s.store_name.toLowerCase().includes(q)) ||
+                                      (s.id && s.id.toLowerCase().includes(q))
+                                    );
+                                  }).map((seller) => {
+                                    const isSelected = overrideSellerId === seller.id;
+                                    const existingActiveOverride = feeOverrides.find(
+                                      o => o.seller_id === seller.id && o.status === 'active'
+                                    );
+                                    return (
+                                      <div
+                                        key={seller.id}
+                                        onClick={() => {
+                                          setOverrideSellerId(seller.id);
+                                          setSellerSearchQuery(`${seller.name || 'Mitra'} (${seller.email})`);
+                                          setIsSellerDropdownOpen(false);
+                                        }}
+                                        className={`p-2.5 hover:bg-teal-50 cursor-pointer transition-colors flex items-center justify-between text-xs ${
+                                          isSelected ? 'bg-teal-50/90 font-medium' : ''
+                                        }`}
+                                      >
+                                        <div className="overflow-hidden pr-2">
+                                          <div className="font-semibold text-slate-800 flex items-center gap-1.5 flex-wrap">
+                                            <span>{seller.name || 'Tanpa Nama'}</span>
+                                            {seller.store_name && (
+                                              <span className="text-[10px] bg-slate-100 text-slate-700 px-1.5 py-0.2 rounded font-medium border border-slate-200">
+                                                {seller.store_name}
+                                              </span>
+                                            )}
+                                            {existingActiveOverride && (
+                                              <span className="text-[10px] bg-amber-50 text-amber-700 border border-amber-200 px-1.5 py-0.2 rounded font-medium">
+                                                Promo: {existingActiveOverride.fee_bps / 100}%
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                                            {seller.email}
+                                          </div>
+                                        </div>
+                                        {isSelected && <Check className="w-4 h-4 text-teal-600 shrink-0" />}
+                                      </div>
+                                    );
+                                  })
+                                )
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        {isManualSellerInput ? 'Masukkan User ID mitra manual.' : 'Data mitra otomatis diambil real-time dari database D1.'}
+                      </p>
+                    </div>
+
+                    {/* Persentase Komisi Platform */}
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Persentase Komisi Platform (%) <span className="text-rose-500">*</span>
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          max="100"
+                          required
+                          value={overrideFeePercent}
+                          onChange={(e) => setOverrideFeePercent(e.target.value)}
+                          placeholder="0 atau 1 atau 5"
+                          className="w-full pl-3 pr-8 py-2 border border-slate-300 rounded-lg text-sm font-bold text-teal-800 bg-white focus:ring-2 focus:ring-teal-500"
+                        />
+                        <span className="absolute right-3 top-2 text-slate-400 font-bold text-sm">%</span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] mt-1">
+                        <span className="text-slate-500">
+                          Kreator menerima: <strong className="text-emerald-700">{(100 - Number(overrideFeePercent || 0)).toFixed(2)}%</strong>
+                        </span>
+                        {Number(overrideFeePercent) === 0 && (
+                          <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-1.5 py-0.2 rounded border border-emerald-200">
+                            Bebas Potongan
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Pembebasan Biaya Transfer Bank (BI-Fast) */}
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Biaya Transfer Bank (BI-Fast) Saat WD
+                      </label>
+                      <select
+                        value={overrideWaiveBankFee ? '1' : '0'}
+                        onChange={(e) => setOverrideWaiveBankFee(e.target.value === '1')}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white font-medium focus:ring-2 focus:ring-teal-500"
+                      >
+                        <option value="0">Tetap Dipotong Standar (Rp 2.500)</option>
+                        <option value="1">Gratis / Bebas Biaya Transfer (Ditanggung Platform)</option>
+                      </select>
+                      <p className="text-[11px] text-slate-500 mt-1">Jika gratis, pencairan dana mitra tidak dipotong biaya transfer.</p>
+                    </div>
+
+                    {/* Berlaku Mulai */}
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block text-xs font-semibold text-slate-700">
+                          Berlaku Mulai (Waktu Lokal) <span className="text-rose-500">*</span>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setOverrideValidFrom(getCurrentLocalDateTimeString())}
+                          className="text-[10px] text-teal-600 hover:underline font-semibold"
+                        >
+                          Sekarang
+                        </button>
+                      </div>
+                      <input
+                        type="datetime-local"
+                        step="1"
+                        required
+                        value={overrideValidFrom}
+                        onChange={(e) => setOverrideValidFrom(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:ring-2 focus:ring-teal-500"
+                      />
+                      <p className="text-[10px] text-slate-400 mt-1">Dikonversi otomatis ke waktu UTC server secara presisi.</p>
+                    </div>
+
+                    {/* Berlaku Sampai */}
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block text-xs font-semibold text-slate-700">
+                          Berlaku Sampai (Waktu Lokal) <span className="text-slate-400 font-normal">(Opsional)</span>
+                        </label>
+                        <div className="flex gap-1.5 text-[10px] font-semibold text-teal-600">
+                          <button
+                            type="button"
+                            onClick={() => setOverrideValidUntil(getFutureLocalDateTimeString(30))}
+                            className="hover:underline"
+                          >
+                            +30 Hari
+                          </button>
+                          <span>•</span>
+                          <button
+                            type="button"
+                            onClick={() => setOverrideValidUntil(getFutureLocalDateTimeString(90))}
+                            className="hover:underline"
+                          >
+                            +3 Bulan
+                          </button>
+                        </div>
+                      </div>
+                      <input
+                        type="datetime-local"
+                        step="1"
+                        min={overrideValidFrom || undefined}
+                        value={overrideValidUntil}
+                        onChange={(e) => setOverrideValidUntil(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:ring-2 focus:ring-teal-500"
+                      />
+                      <p className="text-[10px] text-slate-400 mt-1">Kosongkan jika berlaku permanen hingga dicabut manual.</p>
+                    </div>
+
+                    {/* Label Program Promo */}
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Label Program / Nama Promo <span className="text-rose-500">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={overrideLabel}
+                        onChange={(e) => setOverrideLabel(e.target.value)}
+                        placeholder="Contoh: Promo Spesial Guru Inspiratif 0%"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:ring-2 focus:ring-teal-500"
+                      />
+                      <p className="text-[10px] text-slate-400 mt-1">Nama program yang terlihat oleh mitra dan admin.</p>
+                    </div>
+
+                    {/* Minimal Potongan (Opsional) */}
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Min. Potongan Platform (Rp) <span className="text-slate-400 font-normal">(Opsional)</span>
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        disabled={Number(overrideFeePercent) === 0}
+                        value={overrideMinFee}
+                        onChange={(e) => setOverrideMinFee(e.target.value)}
+                        placeholder={Number(overrideFeePercent) === 0 ? "Tidak aktif saat fee 0%" : "0"}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white disabled:bg-slate-100 disabled:text-slate-400"
+                      />
+                      {Number(overrideFeePercent) === 0 && (
+                        <p className="text-[10px] text-slate-400 mt-1">Dilewati otomatis karena komisi 0% (Rp 0 mutlak).</p>
+                      )}
+                    </div>
+
+                    {/* Maksimal Potongan (Opsional) */}
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Maks. Potongan Platform (Rp) <span className="text-slate-400 font-normal">(Opsional)</span>
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        disabled={Number(overrideFeePercent) === 0}
+                        value={overrideMaxFee}
+                        onChange={(e) => setOverrideMaxFee(e.target.value)}
+                        placeholder={Number(overrideFeePercent) === 0 ? "Tidak aktif saat fee 0%" : "Contoh: 50000"}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white disabled:bg-slate-100 disabled:text-slate-400"
+                      />
+                      {Number(overrideFeePercent) === 0 && (
+                        <p className="text-[10px] text-slate-400 mt-1">Dilewati otomatis karena komisi 0% (Rp 0 mutlak).</p>
+                      )}
+                    </div>
+
+                    {/* Catatan Internal Super Admin */}
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Catatan Internal / Alasan <span className="text-slate-400 font-normal">(Opsional)</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={overrideNotes}
+                        onChange={(e) => setOverrideNotes(e.target.value)}
+                        placeholder="Alasan persetujuan oleh Super Admin"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end gap-3 pt-3 border-t border-slate-200">
+                    <button
+                      type="button"
+                      onClick={() => setShowAddOverrideModal(false)}
+                      className="px-4 py-2 border border-slate-300 text-slate-600 font-semibold rounded-lg text-xs hover:bg-slate-100"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={submittingOverride}
+                      className="px-6 py-2 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-lg text-xs disabled:opacity-50 shadow"
+                    >
+                      {submittingOverride ? 'Menyimpan...' : 'Terapkan Kebijakan Khusus'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {/* Tabel Riwayat & Daftar Override Aktif */}
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold">
+                  <tr>
+                    <th className="px-4 py-3">Mitra / Penjual</th>
+                    <th className="px-4 py-3">Tarif Komisi Khusus</th>
+                    <th className="px-4 py-3">Periode Berlaku</th>
+                    <th className="px-4 py-3">Biaya WD</th>
+                    <th className="px-4 py-3">Status</th>
+                    <th className="px-4 py-3">Label & Catatan</th>
+                    <th className="px-4 py-3 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {feeOverrides.map((item) => {
+                    const is0Percent = item.fee_bps === 0;
+                    return (
+                      <tr key={item.id} className={item.status === 'active' ? 'hover:bg-slate-50' : 'bg-slate-50/50 opacity-75'}>
+                        <td className="px-4 py-3">
+                          <p className="font-bold text-slate-800">{item.seller_name}</p>
+                          <p className="text-[11px] text-slate-400">{item.seller_email}</p>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-1.5">
+                            <span className={`px-2 py-0.5 rounded-md font-extrabold text-xs ${is0Percent ? 'bg-emerald-100 text-emerald-800 border border-emerald-300' : 'bg-teal-50 text-teal-800 border border-teal-200'}`}>
+                              {(item.fee_bps / 100).toFixed(2).replace(/\.00$/, '')}% Fee
+                            </span>
+                            <span className="text-[10px] text-slate-400">
+                              (Seller {(100 - item.fee_bps / 100).toFixed(2).replace(/\.00$/, '')}%)
+                            </span>
+                          </div>
+                          {(item.min_fee != null || item.max_fee != null) && (
+                            <p className="text-[10px] text-slate-500 mt-0.5">
+                              {item.min_fee != null ? `Min: ${formatCurrency(item.min_fee)} ` : ''}
+                              {item.max_fee != null ? `Max: ${formatCurrency(item.max_fee)}` : ''}
+                            </p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 font-medium text-slate-700">
+                          <div className="flex items-center gap-1 text-[11px]">
+                            <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            <span>{safeFormatDate(item.valid_from)}</span>
+                          </div>
+                          <p className="text-[10px] text-slate-400 mt-0.5 pl-4">
+                            s/d {item.valid_until ? safeFormatDate(item.valid_until) : <strong className="text-teal-700 font-semibold">Permanen</strong>}
+                          </p>
+                        </td>
+                        <td className="px-4 py-3">
+                          {item.waive_disbursement_fee === 1 ? (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              Gratis
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-slate-600">Rp 2.500</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${item.status === 'active' ? 'bg-teal-100 text-teal-800' : 'bg-slate-200 text-slate-600'}`}>
+                            {item.status === 'active' ? 'AKTIF' : 'DITANGGUHKAN'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-slate-600 max-w-xs">
+                          <p className="font-semibold text-slate-800 text-[11px]">{item.label}</p>
+                          {item.internal_notes && <p className="text-[10px] text-slate-400 truncate">{item.internal_notes}</p>}
+                          {item.set_by_name && <p className="text-[9px] text-slate-400 mt-0.5">Oleh: {item.set_by_name}</p>}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleOverrideStatus(item.id, item.status)}
+                              className={`text-[11px] font-bold px-2 py-1 rounded transition-colors ${item.status === 'active' ? 'text-amber-700 hover:bg-amber-50' : 'text-teal-700 hover:bg-teal-50'}`}
+                            >
+                              {item.status === 'active' ? 'Tangguhkan' : 'Aktifkan'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteOverride(item.id)}
+                              className="text-slate-400 hover:text-rose-600 p-1 rounded hover:bg-rose-50 transition-colors"
+                              title="Hapus Kebijakan"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {feeOverrides.length === 0 && !loadingOverrides && (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                        Belum ada skema potongan khusus mitra. Klik tombol &quot;Tambah Kebijakan Khusus&quot; di atas untuk membuat promo 0%, 1%, atau persentase khusus lainnya.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       )}
 
@@ -816,7 +1579,18 @@ export const EarningsAdminPanel: React.FC = () => {
                         <p className="font-semibold text-slate-800">{req.seller_name}</p>
                         <p className="text-xs text-slate-500">{req.seller_email}</p>
                       </td>
-                      <td className="px-4 py-3 text-right font-bold text-emerald-700">{formatCurrency(req.amount)}</td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="font-bold text-emerald-700">{formatCurrency(req.amount)}</div>
+                        {req.waive_disbursement_fee === 1 ? (
+                          <span className="inline-block text-[10px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 mt-0.5">
+                            Bebas Biaya WD
+                          </span>
+                        ) : (
+                          <span className="inline-block text-[10px] text-slate-400 mt-0.5">
+                            Biaya BI-Fast: Rp 2.500
+                          </span>
+                        )}
+                      </td>
                       <td className="px-4 py-3 text-slate-600 text-xs max-w-xs">
                         <div className="flex items-start justify-between gap-2 bg-slate-50 p-2 rounded border border-slate-200">
                           <span className="whitespace-pre-wrap font-mono select-all text-slate-800">{req.bank_details}</span>
@@ -1127,8 +1901,28 @@ export const EarningsAdminPanel: React.FC = () => {
                 <p className="font-semibold">{selectedWithdrawal.seller_name}</p>
               </div>
               <div className="mb-4">
-                <p className="text-sm text-slate-500">Jumlah Penarikan</p>
-                <p className="font-bold text-xl">{formatCurrency(selectedWithdrawal.amount)}</p>
+                <p className="text-sm text-slate-500 mb-0.5">Jumlah Penarikan Bersih</p>
+                <div className="flex items-center gap-2">
+                  <p className="font-bold text-xl text-slate-800">{formatCurrency(selectedWithdrawal.amount)}</p>
+                  {selectedWithdrawal.waive_disbursement_fee === 1 ? (
+                    <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                      Bebas Biaya WD
+                    </span>
+                  ) : (
+                    <span className="text-[11px] text-slate-500 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
+                      Potong BI-Fast Rp 2.500
+                    </span>
+                  )}
+                </div>
+                {selectedWithdrawal.waive_disbursement_fee === 1 ? (
+                  <p className="text-xs text-emerald-600 mt-1 font-medium">
+                    ✓ Mitra memiliki promo bebas biaya WD. Transfer nominal penuh: <strong>{formatCurrency(selectedWithdrawal.amount)}</strong>.
+                  </p>
+                ) : (
+                  <p className="text-xs text-slate-500 mt-1">
+                    Estimasi transfer setelah potong biaya BI-Fast Rp 2.500: <strong>{formatCurrency(Math.max(0, selectedWithdrawal.amount - 2500))}</strong>.
+                  </p>
+                )}
               </div>
               <div className="mb-6 p-3 bg-slate-50 rounded-lg border border-slate-100 flex items-start justify-between gap-2">
                 <div>

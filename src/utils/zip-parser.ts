@@ -10,6 +10,7 @@ export interface ZipEntryMeta {
   path: string
   folder: string
   isDirectory: boolean
+  size: number
   compressedSize: number
   uncompressedSize: number
   compressionMethod: number
@@ -253,6 +254,7 @@ export function parseZipBuffer(buffer: ArrayBuffer): ZipArchiveInfo {
       path: rawPath,
       folder,
       isDirectory,
+      size: uncompressedSize,
       compressedSize,
       uncompressedSize,
       compressionMethod,

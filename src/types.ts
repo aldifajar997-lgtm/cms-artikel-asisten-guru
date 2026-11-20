@@ -1,5 +1,11 @@
 export type Bindings = {
   DB: D1Database
+  DB_ANALYTICS?: D1Database
+  DB_LOGS?: D1Database
+  DB_POSTS?: D1Database
+  DB_PRODUCTS?: D1Database
+  DB_MEDIA?: D1Database
+  DB_TRANSACTIONS?: D1Database
   KV: KVNamespace
   R2: R2Bucket
   JWT_SECRET: string
@@ -14,6 +20,9 @@ export type Bindings = {
   HUB_PUBLIC_KEY?: string
   HUB_APP_ID?: string
   S2S_INTERNAL_SECRET?: string
+  WA_GATEWAY_URL?: string
+  WA_GATEWAY_KEY?: string
+  MITRA_PORTAL_URL?: string
 }
 
 export interface JWTPayload {

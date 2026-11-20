@@ -2,20 +2,20 @@ import React, { useState, useEffect, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import api, { handleApiError } from '../utils/api';
-import { 
-  Scale, 
-  FileText, 
-  Save, 
-  History, 
-  RotateCcw, 
-  Eye, 
-  Edit3, 
-  Columns, 
-  CheckCircle, 
-  AlertCircle, 
-  RefreshCw, 
-  Clock, 
-  ShieldCheck, 
+import {
+  Scale,
+  FileText,
+  Save,
+  History,
+  RotateCcw,
+  Eye,
+  Edit3,
+  Columns,
+  CheckCircle,
+  AlertCircle,
+  RefreshCw,
+  Clock,
+  ShieldCheck,
   X,
   Bold,
   Italic,
@@ -290,11 +290,10 @@ export function LegalSettings() {
             <button
               onClick={() => setShowPublishModal(true)}
               disabled={isSaving || !hasUnsavedChanges}
-              className={`flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-xl shadow-sm transition-all ${
-                hasUnsavedChanges
+              className={`flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-xl shadow-sm transition-all ${hasUnsavedChanges
                   ? 'bg-teal-600 text-white hover:bg-teal-700 shadow-teal-600/20'
                   : 'bg-slate-200 text-slate-400 cursor-not-allowed'
-              }`}
+                }`}
             >
               <Save className="w-4 h-4" />
               <span>Simpan & Terbitkan</span>
@@ -323,22 +322,20 @@ export function LegalSettings() {
         <div className="flex items-center gap-2">
           <button
             onClick={() => handleSelectDoc('seller_terms')}
-            className={`flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-xl transition-all ${
-              activeDocId === 'seller_terms'
+            className={`flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-xl transition-all ${activeDocId === 'seller_terms'
                 ? 'bg-teal-600 text-white shadow-sm'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-            }`}
+              }`}
           >
             <FileText className="w-4 h-4" />
             <span>Syarat & Ketentuan Mitra</span>
           </button>
           <button
             onClick={() => handleSelectDoc('seller_privacy')}
-            className={`flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-xl transition-all ${
-              activeDocId === 'seller_privacy'
+            className={`flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-xl transition-all ${activeDocId === 'seller_privacy'
                 ? 'bg-teal-600 text-white shadow-sm'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-            }`}
+              }`}
           >
             <ShieldCheck className="w-4 h-4" />
             <span>Kebijakan Privasi & PDP</span>
@@ -349,9 +346,8 @@ export function LegalSettings() {
         <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
           <button
             onClick={() => setViewMode('split')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors ${
-              viewMode === 'split' ? 'bg-white text-slate-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
+            className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors ${viewMode === 'split' ? 'bg-white text-slate-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
             title="Split-Screen (Editor & Pratinjau)"
           >
             <Columns className="w-3.5 h-3.5" />
@@ -359,9 +355,8 @@ export function LegalSettings() {
           </button>
           <button
             onClick={() => setViewMode('edit')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors ${
-              viewMode === 'edit' ? 'bg-white text-slate-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
+            className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors ${viewMode === 'edit' ? 'bg-white text-slate-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
             title="Hanya Editor"
           >
             <Edit3 className="w-3.5 h-3.5" />
@@ -369,9 +364,8 @@ export function LegalSettings() {
           </button>
           <button
             onClick={() => setViewMode('preview')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors ${
-              viewMode === 'preview' ? 'bg-white text-slate-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-            }`}
+            className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors ${viewMode === 'preview' ? 'bg-white text-slate-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
             title="Hanya Pratinjau"
           >
             <Eye className="w-3.5 h-3.5" />
@@ -405,12 +399,12 @@ export function LegalSettings() {
                 Terakhir Diperbarui:{' '}
                 {currentDoc?.updated_at
                   ? new Date(currentDoc.updated_at).toLocaleString('id-ID', {
-                      day: 'numeric',
-                      month: 'short',
-                      year: 'numeric',
-                      hour: '2-digit',
-                      minute: '2-digit'
-                    })
+                    day: 'numeric',
+                    month: 'short',
+                    year: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit'
+                  })
                   : '-'}
               </span>
             </div>

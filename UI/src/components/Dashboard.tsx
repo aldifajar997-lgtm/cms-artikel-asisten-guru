@@ -3,7 +3,8 @@ import {
   FileText, Sparkles, BarChart3, MousePointerClick, Layers, DollarSign, 
   Percent, CreditCard, AlertCircle, History, Landmark, X, Package, 
   ShoppingCart, LayoutGrid, Eye, CheckCircle2, Clock, Archive, 
-  TrendingUp, Award, Target, ShieldCheck, Activity, HardDrive, Users
+  TrendingUp, Award, Target, ShieldCheck, Activity, HardDrive, Users,
+  Gift, Calendar, UserCheck, FileCheck
 } from 'lucide-react';
 import { UserProfile, ArticleStats, DashboardAnalytics } from '../types';
 import api from '../utils/api';
@@ -16,6 +17,8 @@ import { formatDateTime } from '../utils/dateFormatter';
 interface DashboardProps {
   profile: UserProfile;
   stats: ArticleStats;
+  onSelectArticle?: (article: any) => void;
+  onNavigateTab?: (tab: string) => void;
 }
 
 interface EarningsSummary {
@@ -31,6 +34,38 @@ interface EarningsSummary {
   transferred_count: number;
 }
 
+interface FeePolicyOverride {
+  id: string;
+  label: string;
+  fee_bps: number;
+  valid_from: string;
+  valid_until: string | null;
+  waive_disbursement_fee: boolean;
+}
+
+interface FeePolicy {
+  id: string;
+  fee_bps: number;
+  fee_percent: string;
+  creator_share_percent: string;
+  min_fee: number | null;
+  max_fee: number | null;
+  min_withdrawal_amount: number;
+  min_product_price: number;
+  bank_disbursement_fee: number;
+  override: FeePolicyOverride | null;
+  midtrans?: {
+    payer: string;
+    payer_label: string;
+    qris_rate_bps: number;
+    qris_rate_percent: string;
+    va_fee: number;
+    note: string;
+  };
+  note?: string | null;
+  effective_from?: string;
+}
+
 interface WithdrawalRequest {
   id: string;
   amount: number;
@@ -42,9 +77,14 @@ interface WithdrawalRequest {
   transfer_receipt_url: string | null;
 }
 
-type DashboardViewTab = 'executive' | 'editorial' | 'writer' | 'seller' | 'all';
+type DashboardViewTab = 'executive' | 'editorial' | 'writer' | 'seller' | 'partnership' | 'all';
 
-export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackStats }) => {
+export const Dashboard: React.FC<DashboardProps> = ({ 
+  profile, 
+  stats: fallbackStats,
+  onSelectArticle,
+  onNavigateTab 
+}) => {
   const { success, error: showError } = useToast();
   
   // Real Analytics State
@@ -55,23 +95,24 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
   const roles = profile.role ? profile.role.split(',').map(r => r.trim().toLowerCase()) : [];
   const isSuperAdmin = roles.includes('super admin') || roles.includes('super_admin');
   const isAdmin = isSuperAdmin || roles.includes('admin');
+  const isPureEditor = !isAdmin && roles.includes('editor');
   const isEditor = isAdmin || roles.includes('editor');
-  const isSeller = isAdmin || roles.includes('seller');
-  const isWriter = isAdmin || isEditor || roles.includes('writer');
+  const isPartnershipManager = isAdmin;
+  const isSeller = false;
+  const isWriter = true;
 
   // Menentukan tab awal yang paling relevan secara otomatis sesuai peran (Smart Role Default)
   const getInitialTab = (): DashboardViewTab => {
     if (isSuperAdmin || isAdmin) return 'executive';
-    if (isEditor) return 'editorial';
-    if (isSeller && !isWriter) return 'seller';
-    if (isWriter && !isSeller) return 'writer';
-    return 'all';
+    if (isPureEditor || isEditor) return 'editorial';
+    return 'writer';
   };
 
   const [activeTab, setActiveTab] = useState<DashboardViewTab>(getInitialTab);
 
   // Earnings & Withdrawal State
   const [summary, setSummary] = useState<EarningsSummary | null>(null);
+  const [feePolicy, setFeePolicy] = useState<FeePolicy | null>(null);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
   const [loadingEarnings, setLoadingEarnings] = useState(false);
   
@@ -82,9 +123,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
 
   useEffect(() => {
     fetchRealAnalytics();
-    if (isSeller) {
-      fetchEarningsData();
-    }
   }, [profile.role]);
 
   // Sesuaikan tab otomatis jika profil role berubah
@@ -112,6 +150,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
       const summaryRes = await api.get('/earnings/summary');
       if (summaryRes.data?.summary) {
         setSummary(summaryRes.data.summary);
+      }
+      if (summaryRes.data?.current_fee_policy) {
+        setFeePolicy(summaryRes.data.current_fee_policy);
       }
       
       const withdrawalsRes = await api.get('/earnings/withdrawals');
@@ -156,6 +197,36 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
     return formatDateTime(dateString, true, false);
   };
 
+  const formatPromoDate = (dateStr: string | null) => {
+    if (!dateStr) return 'Permanen (Tanpa Batas Waktu)';
+    try {
+      const utcNormalized = dateStr.includes('T') ? dateStr : dateStr.replace(' ', 'T') + 'Z';
+      const d = new Date(utcNormalized);
+      if (isNaN(d.getTime())) return dateStr;
+      return d.toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' }) + ' ' +
+        d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) + ' WIB';
+    } catch {
+      return dateStr;
+    }
+  };
+
+  const getPromoRemainingDays = (validUntil: string | null) => {
+    if (!validUntil) return null;
+    try {
+      const utcNormalized = validUntil.includes('T') ? validUntil : validUntil.replace(' ', 'T') + 'Z';
+      const target = new Date(utcNormalized).getTime();
+      if (isNaN(target)) return null;
+      const now = new Date().getTime();
+      const diffMs = target - now;
+      if (diffMs <= 0) return 'Berakhir hari ini';
+      const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+      if (diffDays === 1) return 'Tersisa 1 hari lagi';
+      return `Tersisa ${diffDays} hari lagi`;
+    } catch {
+      return null;
+    }
+  };
+
   // Safe fallback statistics
   const articleData = analytics?.articles || {
     total_articles: fallbackStats.totalArticles,
@@ -178,6 +249,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
     total_products: 0,
     published_count: 0,
     draft_count: 0,
+    pending_review_count: 0,
+    revision_count: 0,
     archived_count: 0,
     total_views: 0,
     total_sales: summary?.total_transactions || 0,
@@ -220,17 +293,14 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-teal-500/20 border border-teal-400/30 text-teal-200 text-xs font-semibold mb-3">
               {isAdmin && <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />}
               {isEditor && !isAdmin && <Award className="w-3.5 h-3.5 text-indigo-400" />}
-              {isWriter && !isAdmin && !isEditor && <Target className="w-3.5 h-3.5 text-teal-400" />}
-              {isSeller && !isAdmin && !isWriter && <ShoppingCart className="w-3.5 h-3.5 text-amber-400" />}
+              {!isAdmin && !isEditor && <Target className="w-3.5 h-3.5 text-teal-400" />}
               
               <span>
                 {isAdmin 
                   ? 'Panel Eksekutif & Manajemen Platform' 
                   : isEditor 
                     ? 'Meja Redaksi & Quality Governance' 
-                    : isSeller && !isWriter 
-                      ? 'Pusat Niaga & Produk Digital' 
-                      : 'Studio Kreator Jurnalistik'}
+                    : 'Studio Kreator Jurnalistik'}
               </span>
             </div>
 
@@ -239,12 +309,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
             </h1>
             <p className="text-slate-300 text-xs sm:text-sm max-w-2xl leading-relaxed">
               {isAdmin 
-                ? 'Pantau kesehatan platform, omset ekosistem marketplace, dan koordinasi antrean editorial seluruh media.'
+                ? 'Pantau kesehatan platform, performa artikel, dan koordinasi antrean editorial seluruh media.'
                 : isEditor 
                   ? 'Tinjau draf penulis, pantau produktivitas redaksi, dan jaga standar kualitas SEO konten.'
-                  : isWriter 
-                    ? 'Fokus pada pencapaian target menulis bulanan dan tingkatkan jangkauan pembaca setia Anda.'
-                    : 'Kelola penjualan produk digital Anda, pantau omset harian, dan cairkan saldo pendapatan.'}
+                  : 'Fokus pada pencapaian target menulis bulanan dan tingkatkan jangkauan pembaca setia Anda.'}
             </p>
           </div>
 
@@ -301,6 +369,21 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
             </button>
           )}
 
+          {/* Opsi Tab Kemitraan & Kurasi Produk (Admin & Super Admin) */}
+          {isPartnershipManager && (
+            <button 
+              type="button"
+              onClick={() => setActiveTab('partnership')}
+              className={`px-3.5 py-1.5 rounded-lg transition-all flex items-center gap-1.5 ${
+                activeTab === 'partnership' 
+                  ? 'bg-white text-teal-800 shadow-sm font-bold' 
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Package className="w-3.5 h-3.5 text-amber-600" /> Produk & Kurasi
+            </button>
+          )}
+
           {/* Opsi Tab Penulis */}
           {isWriter && (
             <button 
@@ -316,33 +399,21 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
             </button>
           )}
 
-          {/* Opsi Tab Seller */}
-          {isSeller && (
+
+          {/* Opsi Ringkasan Global (Semua) */}
+          {!isPureEditor && (
             <button 
               type="button"
-              onClick={() => setActiveTab('seller')}
+              onClick={() => setActiveTab('all')}
               className={`px-3.5 py-1.5 rounded-lg transition-all flex items-center gap-1.5 ${
-                activeTab === 'seller' 
+                activeTab === 'all' 
                   ? 'bg-white text-teal-800 shadow-sm font-bold' 
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Package className="w-3.5 h-3.5 text-amber-600" /> Pusat Seller
+              <LayoutGrid className="w-3.5 h-3.5" /> Ringkasan Global
             </button>
           )}
-
-          {/* Opsi Ringkasan Global (Semua) */}
-          <button 
-            type="button"
-            onClick={() => setActiveTab('all')}
-            className={`px-3.5 py-1.5 rounded-lg transition-all flex items-center gap-1.5 ${
-              activeTab === 'all' 
-                ? 'bg-white text-teal-800 shadow-sm font-bold' 
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <LayoutGrid className="w-3.5 h-3.5" /> Ringkasan Global
-          </button>
         </div>
       </div>
 
@@ -471,9 +542,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
                 <Clock className="w-4 h-4" />
               </div>
               <div>
-                <p className="text-[10px] font-semibold text-indigo-600 uppercase tracking-wider">Antrean Draf</p>
+                <p className="text-[10px] font-semibold text-indigo-600 uppercase tracking-wider">Antrean Kurasi</p>
                 <p className="text-lg font-bold text-indigo-900 leading-tight">{editorialDesk?.pending_drafts_count || 0}</p>
-                <p className="text-[10px] text-indigo-500 font-medium">Perlu review redaksi</p>
+                <p className="text-[10px] text-indigo-500 font-medium">Perlu kurasi redaksi</p>
               </div>
             </div>
 
@@ -511,36 +582,53 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
             </div>
           </div>
 
-          {/* Antrean Draf Review & Leaderboard Penulis (Side by Side) */}
+          {/* Antrean Kurasi & Leaderboard Penulis (Side by Side) */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             
-            {/* Widget 1: Antrean Draf Review Redaksi */}
+            {/* Widget 1: Antrean Kurasi Redaksi */}
             <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm flex flex-col justify-between">
               <div>
                 <h4 className="text-sm font-bold text-slate-800 mb-3 flex items-center gap-2">
-                  <Clock className="w-4 h-4 text-amber-500" /> Antrean Draf yang Menunggu Review
+                  <Clock className="w-4 h-4 text-amber-500" /> Antrean Artikel yang Menunggu Kurasi
                 </h4>
                 {editorialDesk?.pending_review_queue && editorialDesk.pending_review_queue.length > 0 ? (
                   <div className="divide-y divide-slate-100">
                     {editorialDesk.pending_review_queue.map((item) => (
-                      <div key={item.id} className="py-2.5 flex items-center justify-between gap-3">
+                      <div 
+                        key={item.id} 
+                        onClick={() => onSelectArticle ? onSelectArticle(item) : onNavigateTab?.('list-artikel')}
+                        className="py-2.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 hover:bg-indigo-50/70 cursor-pointer transition-all group"
+                        title="Klik untuk membuka dan mengkurasi naskah ini"
+                      >
                         <div className="min-w-0">
-                          <p className="text-xs font-bold text-slate-900 truncate">{item.title}</p>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <p className="text-xs font-bold text-slate-900 group-hover:text-indigo-600 transition-colors truncate">{item.title}</p>
+                            {item.is_revision_update && (
+                              <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 shrink-0">
+                                Pembaruan Terbit
+                              </span>
+                            )}
+                          </div>
                           <p className="text-[11px] text-slate-400 flex items-center gap-2 mt-0.5">
                             <span>Oleh: <strong className="text-slate-600">{item.author_name || 'Penulis'}</strong></span>
                             <span>•</span>
                             <span>{item.word_count || 0} kata</span>
                           </p>
                         </div>
-                        <span className="inline-flex px-2 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200 shrink-0">
-                          SEO: {item.seo_score || 0}
-                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="inline-flex px-2 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+                            SEO: {item.seo_score || 0}
+                          </span>
+                          <span className="text-[11px] font-semibold text-indigo-600 group-hover:underline">
+                            Kurasi &rarr;
+                          </span>
+                        </div>
                       </div>
                     ))}
                   </div>
                 ) : (
                   <div className="text-center py-8 text-slate-400 text-xs bg-slate-50 rounded-xl">
-                    Semua artikel draf telah selesai ditinjau. Kerja bagus tim redaksi!
+                    Semua artikel yang diajukan telah selesai dikurasi. Kerja bagus tim redaksi!
                   </div>
                 )}
               </div>
@@ -598,6 +686,227 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
                 data={articleData.status_distribution}
                 loading={loadingAnalytics}
               />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* VIEW: MANAGER KEMITRAAN & PRODUK (PARTNERSHIP & PRODUCT DESK)        */}
+      {/* ==================================================================== */}
+      {activeTab === 'partnership' && isPartnershipManager && (
+        <div className="space-y-6 animate-in fade-in duration-300">
+          <div className="flex items-center justify-between">
+            <h3 className="text-base font-bold text-slate-800 flex items-center gap-2">
+              <UserCheck className="w-5 h-5 text-teal-600" /> Meja Kemitraan & Kurasi Produk Marketplace
+            </h3>
+            <span className="text-xs text-slate-500 font-medium">Tata kelola verifikasi mitra seller & kurasi modul</span>
+          </div>
+
+          {/* 4 Kartu Metrik Kemitraan & Produk */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="bg-amber-50/70 p-4 rounded-xl border border-amber-100 shadow-sm flex items-center space-x-3">
+              <div className="w-10 h-10 rounded-lg bg-amber-100 flex items-center justify-center text-amber-700 shrink-0">
+                <Clock className="w-4 h-4" />
+              </div>
+              <div>
+                <p className="text-[10px] font-semibold text-amber-700 uppercase tracking-wider">Antrean Produk</p>
+                <p className="text-lg font-bold text-amber-900 leading-tight">
+                  {analytics?.partnership_desk?.pending_products_count ?? productData.pending_review_count ?? 0}
+                </p>
+                <p className="text-[10px] text-amber-600 font-medium">Perlu kurasi mutu</p>
+              </div>
+            </div>
+
+            <div className="bg-teal-50/70 p-4 rounded-xl border border-teal-100 shadow-sm flex items-center space-x-3">
+              <div className="w-10 h-10 rounded-lg bg-teal-100 flex items-center justify-center text-teal-700 shrink-0">
+                <UserCheck className="w-4 h-4" />
+              </div>
+              <div>
+                <p className="text-[10px] font-semibold text-teal-700 uppercase tracking-wider">Verifikasi Seller</p>
+                <p className="text-lg font-bold text-teal-900 leading-tight">
+                  {analytics?.partnership_desk?.pending_sellers_count ?? 0}
+                </p>
+                <p className="text-[10px] text-teal-600 font-medium">Calon mitra antre</p>
+              </div>
+            </div>
+
+            <div className="bg-emerald-50/70 p-4 rounded-xl border border-emerald-100 shadow-sm flex items-center space-x-3">
+              <div className="w-10 h-10 rounded-lg bg-emerald-100 flex items-center justify-center text-emerald-700 shrink-0">
+                <Users className="w-4 h-4" />
+              </div>
+              <div>
+                <p className="text-[10px] font-semibold text-emerald-700 uppercase tracking-wider">Seller Terverifikasi</p>
+                <p className="text-lg font-bold text-emerald-900 leading-tight">
+                  {analytics?.partnership_desk?.active_sellers_count ?? 0}
+                </p>
+                <p className="text-[10px] text-emerald-600 font-medium">Mitra resmi aktif</p>
+              </div>
+            </div>
+
+            <div className="bg-sky-50/70 p-4 rounded-xl border border-sky-100 shadow-sm flex items-center space-x-3">
+              <div className="w-10 h-10 rounded-lg bg-sky-100 flex items-center justify-center text-sky-700 shrink-0">
+                <Package className="w-4 h-4" />
+              </div>
+              <div>
+                <p className="text-[10px] font-semibold text-sky-700 uppercase tracking-wider">Produk Terbit</p>
+                <p className="text-lg font-bold text-sky-900 leading-tight">
+                  {productData.published_count}
+                </p>
+                <p className="text-[10px] text-sky-600 font-medium">Etalase Hub aktif</p>
+              </div>
+            </div>
+          </div>
+
+          {/* Antrean Verifikasi Seller & Antrean Kurasi Produk (Side by Side) */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            
+            {/* Widget 1: Antrean Verifikasi Seller Baru */}
+            <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm flex flex-col justify-between">
+              <div>
+                <div className="flex items-center justify-between mb-3">
+                  <h4 className="text-sm font-bold text-slate-800 flex items-center gap-2">
+                    <UserCheck className="w-4 h-4 text-teal-600" /> Pengajuan Kemitraan Seller Baru
+                  </h4>
+                  <button 
+                    onClick={() => onNavigateTab?.('persetujuan-seller')}
+                    className="text-xs font-semibold text-teal-700 hover:underline cursor-pointer"
+                  >
+                    Buka Semua &rarr;
+                  </button>
+                </div>
+                {analytics?.partnership_desk?.pending_sellers_queue && analytics.partnership_desk.pending_sellers_queue.length > 0 ? (
+                  <div className="divide-y divide-slate-100">
+                    {analytics.partnership_desk.pending_sellers_queue.map((seller) => (
+                      <div 
+                        key={seller.id} 
+                        onClick={() => onNavigateTab?.('persetujuan-seller')}
+                        className="py-3 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 hover:bg-teal-50/60 cursor-pointer transition-all group"
+                        title="Klik untuk meninjau dan verifikasi data seller ini"
+                      >
+                        <div className="min-w-0 flex items-center gap-3">
+                          <div className="w-9 h-9 rounded-xl bg-teal-100 text-teal-800 flex items-center justify-center text-xs font-bold shrink-0">
+                            {seller.name ? seller.name.slice(0, 2).toUpperCase() : 'SE'}
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-slate-900 group-hover:text-teal-700 transition-colors truncate">
+                              {seller.store_name || seller.name || 'Calon Mitra'}
+                            </p>
+                            <p className="text-[11px] text-slate-400 truncate">
+                              {seller.email} • {seller.primary_niche || 'Materi Pendidikan'}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="text-[11px] font-semibold text-teal-700 group-hover:underline shrink-0">
+                          Tinjau &rarr;
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-center py-8 text-slate-400 text-xs bg-slate-50 rounded-xl">
+                    Semua pendaftaran calon seller telah diverifikasi. Antrean bersih!
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Widget 2: Antrean Kurasi Produk Digital */}
+            <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm flex flex-col justify-between">
+              <div>
+                <div className="flex items-center justify-between mb-3">
+                  <h4 className="text-sm font-bold text-slate-800 flex items-center gap-2">
+                    <FileCheck className="w-4 h-4 text-amber-600" /> Antrean Produk Menunggu Kurasi
+                  </h4>
+                  <button 
+                    onClick={() => onNavigateTab?.('kurasi-produk')}
+                    className="text-xs font-semibold text-teal-700 hover:underline cursor-pointer"
+                  >
+                    Buka Semua &rarr;
+                  </button>
+                </div>
+                {analytics?.partnership_desk?.pending_products_queue && analytics.partnership_desk.pending_products_queue.length > 0 ? (
+                  <div className="divide-y divide-slate-100">
+                    {analytics.partnership_desk.pending_products_queue.map((prod) => (
+                      <div 
+                        key={prod.id} 
+                        onClick={() => onNavigateTab?.('kurasi-produk')}
+                        className="py-3 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 hover:bg-amber-50/60 cursor-pointer transition-all group"
+                        title="Klik untuk membuka ruang kurasi produk ini"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-slate-900 group-hover:text-teal-700 transition-colors truncate">
+                            {prod.title}
+                          </p>
+                          <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                            Oleh: <strong className="text-slate-600">{prod.store_name || prod.author_name || 'Mitra'}</strong> • {formatCurrency(prod.price || 0)}
+                          </p>
+                        </div>
+                        <span className="text-[11px] font-semibold text-amber-700 group-hover:underline shrink-0">
+                          Kurasi &rarr;
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-center py-8 text-slate-400 text-xs bg-slate-50 rounded-xl">
+                    Tidak ada produk dalam antrean kurasi. Semua produk siap tayang!
+                  </div>
+                )}
+              </div>
+            </div>
+
+          </div>
+
+          {/* Tren Produk & Distribusi Mutu Marketplace */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <EarningsBarChart 
+              title="Aktivitas Volume Transaksi Marketplace"
+              data={productData.trend} 
+              loading={loadingAnalytics} 
+            />
+            <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm flex flex-col justify-between">
+              <div>
+                <h4 className="text-sm font-bold text-slate-800 mb-4 flex items-center gap-2">
+                  <Package className="w-4 h-4 text-teal-600" /> Status Katalog Produk Platform
+                </h4>
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div className="p-3 bg-teal-50 rounded-xl border border-teal-100">
+                    <p className="text-slate-500 text-[11px]">Terpublikasi</p>
+                    <p className="text-lg font-bold text-teal-800 mt-1">{productData.published_count}</p>
+                  </div>
+                  <div className="p-3 bg-amber-50 rounded-xl border border-amber-100">
+                    <p className="text-slate-500 text-[11px]">Menunggu Kurasi</p>
+                    <p className="text-lg font-bold text-amber-800 mt-1">{productData.pending_review_count || 0}</p>
+                  </div>
+                  <div className="p-3 bg-rose-50 rounded-xl border border-rose-100">
+                    <p className="text-slate-500 text-[11px]">Perlu Revisi / Ditolak</p>
+                    <p className="text-lg font-bold text-rose-800 mt-1">{productData.revision_count || 0}</p>
+                  </div>
+                  <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
+                    <p className="text-slate-500 text-[11px]">Diarsipkan</p>
+                    <p className="text-lg font-bold text-slate-800 mt-1">{productData.archived_count || 0}</p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-4 pt-4 border-t border-slate-100 flex items-center justify-between text-xs">
+                <span className="text-slate-500">Aksi Cepat:</span>
+                <div className="flex items-center gap-2">
+                  <button 
+                    onClick={() => onNavigateTab?.('kurasi-produk')}
+                    className="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-lg transition cursor-pointer"
+                  >
+                    Buka Kurasi Produk
+                  </button>
+                  <button 
+                    onClick={() => onNavigateTab?.('persetujuan-seller')}
+                    className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white font-bold rounded-lg transition cursor-pointer"
+                  >
+                    Verifikasi Seller
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -806,6 +1115,74 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
             <span className="text-xs text-slate-500 font-medium">Performa katalog & penjualan produk</span>
           </div>
 
+          {/* Banner Promo Komisi Khusus Mitra (Jika Sedang Aktif) */}
+          {feePolicy?.override ? (
+            <div className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-emerald-600 via-teal-700 to-indigo-900 p-6 text-white shadow-lg shadow-emerald-900/20 border border-emerald-400/30">
+              <div className="absolute -top-12 -right-12 w-48 h-48 rounded-full bg-white/10 blur-2xl pointer-events-none"></div>
+              <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-amber-400 text-slate-950 uppercase tracking-wide shadow-sm">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-950 fill-amber-950" /> Promo Komisi Spesial Aktif
+                    </span>
+                    {getPromoRemainingDays(feePolicy.override.valid_until) && (
+                      <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-semibold bg-white/20 backdrop-blur-md text-white border border-white/20">
+                        <Clock className="w-3.5 h-3.5 text-amber-300" />
+                        {getPromoRemainingDays(feePolicy.override.valid_until)}
+                      </span>
+                    )}
+                  </div>
+                  <h4 className="text-xl font-black tracking-tight text-white flex items-center gap-2">
+                    {feePolicy.override.label}
+                  </h4>
+                  <p className="text-xs text-emerald-100 max-w-xl leading-relaxed">
+                    Selamat! Akun Anda mendapatkan perlakuan komisi khusus. Nikmati potongan platform super hemat dan maksimalkan penghasilan produk digital Anda selama periode promo berlangsung.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 shrink-0">
+                  <div className="bg-white/10 backdrop-blur-md border border-white/15 rounded-xl p-3 text-center">
+                    <p className="text-[10px] font-bold text-emerald-200 uppercase tracking-wider">Potongan Platform</p>
+                    <p className="text-2xl font-black text-amber-300">{feePolicy.fee_percent}</p>
+                    <p className="text-[10px] text-emerald-200">Standar: 15%</p>
+                  </div>
+                  <div className="bg-white/10 backdrop-blur-md border border-white/15 rounded-xl p-3 text-center">
+                    <p className="text-[10px] font-bold text-emerald-200 uppercase tracking-wider">Hak Bersih Anda</p>
+                    <p className="text-2xl font-black text-white">{feePolicy.creator_share_percent}</p>
+                    <p className="text-[10px] text-emerald-200">Dari harga jual</p>
+                  </div>
+                  <div className="col-span-2 sm:col-span-1 bg-white/10 backdrop-blur-md border border-white/15 rounded-xl p-3 text-center flex flex-col justify-center">
+                    <p className="text-[10px] font-bold text-emerald-200 uppercase tracking-wider">Biaya Transfer WD</p>
+                    <p className={`text-base font-black ${feePolicy.override.waive_disbursement_fee ? 'text-amber-300' : 'text-white'}`}>
+                      {feePolicy.override.waive_disbursement_fee ? 'GRATIS' : 'Rp 2.500'}
+                    </p>
+                    <p className="text-[10px] text-emerald-200">
+                      {feePolicy.override.waive_disbursement_fee ? 'Bebas biaya' : 'Per penarikan'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-4 pt-4 border-t border-white/15 flex flex-wrap items-center justify-between text-xs text-emerald-100/90 gap-2">
+                <span className="flex items-center gap-1.5">
+                  <Calendar className="w-3.5 h-3.5 text-amber-300" />
+                  Masa Berlaku Promo: <strong>{formatPromoDate(feePolicy.override.valid_until)}</strong>
+                </span>
+                <span className="text-[11px] text-emerald-200 italic">
+                  *Setelah periode promo berakhir, skema komisi otomatis kembali ke tarif standar platform.
+                </span>
+              </div>
+            </div>
+          ) : (
+            <div className="bg-slate-50 border border-slate-200/80 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between text-xs text-slate-600 gap-2">
+              <div className="flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                <span>Skema Tarif Platform Aktif: <strong>{feePolicy?.fee_percent || '15%'}</strong> (Hak Anda: <strong>{feePolicy?.creator_share_percent || '85%'}</strong>)</span>
+              </div>
+              <span className="text-slate-400 text-[11px]">Biaya transfer penarikan dana: Rp 2.500 / transaksi</span>
+            </div>
+          )}
+
           {/* 4 Kartu Metrik Merchant */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm flex items-center space-x-4">
@@ -1007,9 +1384,16 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
         <div className="space-y-6 pt-4 border-t border-slate-200/80">
           <div className="flex flex-col sm:flex-row justify-between sm:items-end gap-3 mb-2">
             <div>
-              <h2 className="text-lg font-bold text-slate-800 tracking-tight flex items-center gap-2">
-                <DollarSign className="w-5 h-5 text-emerald-600" /> Ringkasan Keuangan & Saldo Penjualan
-              </h2>
+              <div className="flex items-center gap-2">
+                <h2 className="text-lg font-bold text-slate-800 tracking-tight flex items-center gap-2">
+                  <DollarSign className="w-5 h-5 text-emerald-600" /> Ringkasan Keuangan & Saldo Penjualan
+                </h2>
+                {feePolicy?.override && (
+                  <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-300">
+                    <Sparkles className="w-3 h-3 text-emerald-700" /> Promo {feePolicy.fee_percent}
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-slate-500">Kelola saldo hak seller dan ajukan penarikan dana ke rekening Anda</p>
             </div>
             {summary && summary.pending_payout >= 10000 && (
@@ -1040,7 +1424,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
                   <Percent className="w-4 h-4" /> Biaya Admin
                 </p>
                 <p className="text-lg sm:text-xl font-bold text-rose-600">-{formatCurrency(summary.total_admin_fee)}</p>
-                <p className="text-[10px] text-slate-400 mt-1">Biaya platform</p>
+                <p className="text-[10px] text-slate-400 mt-1">
+                  {feePolicy?.override ? `Tarif promo aktif ${feePolicy.fee_percent}` : 'Biaya platform'}
+                </p>
               </div>
 
               <div className="bg-emerald-50 p-4 rounded-xl border border-emerald-100 shadow-sm flex flex-col justify-center">
@@ -1135,10 +1521,26 @@ export const Dashboard: React.FC<DashboardProps> = ({ profile, stats: fallbackSt
               <button onClick={() => setShowWithdrawModal(false)} className="text-slate-400 hover:text-slate-600"><X className="w-5 h-5" /></button>
             </div>
             <div className="p-6">
-              <div className="bg-emerald-50 rounded-lg p-4 mb-6 border border-emerald-100 text-center">
+              <div className="bg-emerald-50 rounded-lg p-4 mb-3 border border-emerald-100 text-center">
                 <p className="text-xs text-emerald-700 mb-1 font-medium">Total Saldo yang Akan Ditarik</p>
                 <p className="text-2xl font-extrabold text-emerald-700">{formatCurrency(summary.pending_payout)}</p>
               </div>
+
+              {feePolicy?.override?.waive_disbursement_fee ? (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 mb-4 flex items-center gap-2.5 text-xs text-amber-900">
+                  <Gift className="w-4 h-4 text-amber-600 shrink-0" />
+                  <p>
+                    <strong>Fasilitas Promo Aktif:</strong> Bebas biaya transfer antar bank! Saldo Anda akan ditransfer <strong>utuh tanpa potongan Rp 2.500</strong>.
+                  </p>
+                </div>
+              ) : (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 mb-4 flex items-center gap-2.5 text-xs text-slate-600">
+                  <Landmark className="w-4 h-4 text-slate-500 shrink-0" />
+                  <p>
+                    Biaya administrasi transfer antar-bank: <strong>Rp 2.500</strong> (akan dipotong otomatis dari transfer penarikan).
+                  </p>
+                </div>
+              )}
 
               <form onSubmit={handleWithdrawSubmit} className="space-y-4">
                 <div>

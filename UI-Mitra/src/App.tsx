@@ -19,6 +19,9 @@ const MitraOnboardingForm = lazy(() => import('./components/MitraOnboardingForm'
 const ApprovalStatusPage = lazy(() => import('./components/ApprovalStatusPage').then(m => ({ default: m.ApprovalStatusPage })));
 const SellerTermsModal = lazy(() => import('./components/SellerTermsModal').then(m => ({ default: m.SellerTermsModal })));
 const StandaloneLegalPage = lazy(() => import('./components/StandaloneLegalPage').then(m => ({ default: m.StandaloneLegalPage })));
+const SellerApprovalList = lazy(() => import('./components/SellerApprovalList').then(m => ({ default: m.SellerApprovalList })));
+const ProductCuration = lazy(() => import('./components/ProductCuration').then(m => ({ default: m.ProductCuration })));
+const AiIntegrationTab = lazy(() => import('./components/AiIntegrationTab').then(m => ({ default: m.AiIntegrationTab })));
 
 function TabLoadingSkeleton() {
   return (
@@ -69,9 +72,26 @@ function AppContent() {
   // Active Tab State
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
+  const [curationTargetProductId, setCurationTargetProductId] = useState<string | null>(null);
 
   // User & Store State
   const [profile, setProfile] = useState<UserProfile>(DEFAULT_EMPTY_PROFILE);
+
+  // Perhitungan Role Pengguna secara Konsisten
+  const roles = profile.role ? profile.role.split(',').map(r => r.trim().toLowerCase()) : [];
+  const isSuperAdmin = roles.includes('super admin') || roles.includes('super_admin');
+  const isAdmin = isSuperAdmin || roles.includes('admin');
+  const isPartnershipManager = isAdmin || 
+    roles.includes('role-partnership-product') || 
+    roles.includes('partnership_manager') || 
+    roles.includes('product_manager') || 
+    roles.includes('manager kemitraan & produk') || 
+    roles.includes('kurator produk');
+  const isSuperAdminOrAdmin = isSuperAdmin || isAdmin || isPartnershipManager;
+
+  // State Badge Kurasi
+  const [curationCount, setCurationCount] = useState<number>(0);
+  const [pendingSellerCount, setPendingSellerCount] = useState<number>(0);
 
   // Product State
   const [products, setProducts] = useState<Product[]>([]);
@@ -91,6 +111,17 @@ function AppContent() {
   // Sesi Inisialisasi Cepat: Hanya verifikasi sesi & profil user tanpa memblokir ratusan KB produk
   useEffect(() => {
     const initSession = async () => {
+      // Safeguard Domain Canonical: Lemparkan pengunjung mitra.asisten-guru.my.id ke domain resmi mitra.asisten-guru.id
+      if (window.location.hostname === 'mitra.asisten-guru.my.id') {
+        window.location.replace('https://mitra.asisten-guru.id' + window.location.pathname + window.location.search + window.location.hash);
+        return;
+      }
+
+      // Proteksi URL /mcp di Sisi Klien: Jalur /mcp adalah protokol mesin AI, bersihkan dari URL browser
+      if (window.location.pathname === '/mcp' || window.location.pathname.startsWith('/mcp/')) {
+        window.history.replaceState({}, document.title, '/');
+      }
+
       try {
         // 1. Cek Callback SSO dari Hub Asisten Guru
         const urlParams = new URLSearchParams(window.location.search);
@@ -106,14 +137,14 @@ function AppContent() {
             if (ssoRes.data?.access_token) {
               setAccessToken(ssoRes.data.access_token);
               setIsAuthenticated(true);
-              window.history.replaceState({}, document.title, window.location.pathname);
+              window.history.replaceState({}, document.title, window.location.pathname === '/mcp' || window.location.pathname.startsWith('/mcp/') ? '/' : window.location.pathname);
               await loadUserProfile();
               return;
             }
           } catch (ssoErr) {
             console.error('SSO Callback error', ssoErr);
             showError(handleApiError(ssoErr));
-            window.history.replaceState({}, document.title, window.location.pathname);
+            window.history.replaceState({}, document.title, window.location.pathname === '/mcp' || window.location.pathname.startsWith('/mcp/') ? '/' : window.location.pathname);
           }
         }
 
@@ -217,6 +248,35 @@ function AppContent() {
       .catch(() => {});
   }, [isAuthenticated]);
 
+  // Background fetch non-blocking untuk notifikasi antrean kurasi produk dan persetujuan seller (Khusus Admin / Super Admin)
+  const fetchCurationBadges = async () => {
+    if (!isAuthenticated || !isSuperAdminOrAdmin) return;
+    try {
+      const res = await api.get('/products/admin/curation-queue?limit=1');
+      const total = typeof res.data?.total_unfiltered === 'number' 
+        ? res.data.total_unfiltered 
+        : (typeof res.data?.total === 'number' ? res.data.total : 0);
+      setCurationCount(total);
+    } catch {
+      // abaikan jika tidak memiliki izin
+    }
+
+    if (isSuperAdmin || isPartnershipManager) {
+      try {
+        const sRes = await api.get('/users/sellers/pending');
+        if (Array.isArray(sRes.data?.data)) {
+          setPendingSellerCount(sRes.data.data.length);
+        }
+      } catch {
+        // abaikan jika tidak memiliki izin
+      }
+    }
+  };
+
+  useEffect(() => {
+    fetchCurationBadges();
+  }, [isAuthenticated, isSuperAdminOrAdmin, isSuperAdmin, isPartnershipManager]);
+
   // Lazy data loading: Ambil produk saat pengguna membuka tab 'list-produk'
   useEffect(() => {
     if (isAuthenticated && activeTab === 'list-produk' && !productsLoaded && !isLoadingProducts) {
@@ -251,7 +311,7 @@ function AppContent() {
   const fetchProductsList = async (isLoadMore = false, overrideOffset?: number) => {
     const offset = isLoadMore ? (overrideOffset !== undefined ? overrideOffset : productOffset) : 0;
     try {
-      const res = await api.get(`/products/admin/all?limit=50&offset=${offset}`);
+      const res = await api.get(`/products/admin/all?limit=50&offset=${offset}&scope=seller`);
       if (res.data?.data) {
         const fetched = res.data.data;
         if (isLoadMore) {
@@ -272,6 +332,16 @@ function AppContent() {
     setIsLoadingMoreProducts(true);
     await fetchProductsList(true, productOffset);
     setIsLoadingMoreProducts(false);
+  };
+
+  const handleNavigateToProducts = () => {
+    setActiveTab('list-produk');
+    setTimeout(() => {
+      const scrollContainer = document.querySelector('main .overflow-y-auto');
+      if (scrollContainer) {
+        scrollContainer.scrollTop = 0;
+      }
+    }, 10);
   };
 
   const handleNewProduct = () => {
@@ -328,6 +398,7 @@ function AppContent() {
         category_id: savedProduct.category_id,
         meta_title: savedProduct.meta_title,
         meta_description: savedProduct.meta_description,
+        session_media_keys: savedProduct.session_media_keys || [],
       };
 
       const isNew = savedProduct.id.startsWith('prod-');
@@ -381,6 +452,37 @@ function AppContent() {
         handleNewProduct();
       }
     }
+  };
+
+  const markProductStatus = (id: string, status: Product['status']) => {
+    setProducts(prev => prev.map(p => p.id === id ? { ...p, status, submitted_for_review_at: status === 'pending_review' ? new Date().toISOString() : undefined } : p));
+    setCurrentProduct(prev => prev && prev.id === id ? { ...prev, status } : prev);
+  };
+
+  const handleSubmitReviewFromList = async (id: string) => {
+    try {
+      await api.post(`/products/${id}/submit-review`);
+      markProductStatus(id, 'pending_review');
+      success('Produk berhasil diajukan ke antrean kurasi.');
+    } catch (err) {
+      showError(handleApiError(err));
+      throw err;
+    }
+  };
+
+  const handleCancelReview = async (id: string) => {
+    try {
+      await api.post(`/products/${id}/cancel-review`);
+      markProductStatus(id, 'draft');
+      success('Pengajuan kurasi dibatalkan. Produk kembali menjadi draf.');
+    } catch (err) {
+      showError(handleApiError(err));
+      throw err;
+    }
+  };
+
+  const handleRefreshProducts = async () => {
+    await fetchProductsList();
   };
 
   const handleArchiveProduct = async (id: string) => {
@@ -458,12 +560,12 @@ function AppContent() {
   }
 
   // Middleware Guard Status Mitra (Aturan 3, 4, 5, 6)
-  const isSuperAdminOrAdmin = profile.role === 'super_admin' || profile.role === 'Admin';
+  // Admin dan Super Admin selalu dapat mengakses workspace tanpa terhalang status pendaftaran seller
   const isApproved = isSuperAdminOrAdmin || profile.seller_status === 'approved';
-  const isPending = profile.seller_status === 'pending';
-  const isRejected = profile.seller_status === 'rejected';
-  const isSuspended = profile.seller_status === 'suspended';
-  const isNewUser = !isApproved && !isPending && !isRejected && !isSuspended;
+  const isPending = !isSuperAdminOrAdmin && profile.seller_status === 'pending';
+  const isRejected = !isSuperAdminOrAdmin && profile.seller_status === 'rejected';
+  const isSuspended = !isSuperAdminOrAdmin && profile.seller_status === 'suspended';
+  const isNewUser = !isSuperAdminOrAdmin && !isApproved && !isPending && !isRejected && !isSuspended;
 
   // Kasus 1: User Baru -> Tahan & alihkan ke form pengisian data khusus, JANGAN beri tampilan dashboard (Aturan 4)
   if (isNewUser) {
@@ -584,6 +686,8 @@ function AppContent() {
         profile={profile}
         productCount={products.length}
         complaintCount={complaintCount}
+        curationCount={curationCount}
+        pendingSellerCount={pendingSellerCount}
       />
 
       {/* Main Workspace */}
@@ -594,7 +698,7 @@ function AppContent() {
             {activeTab === 'dashboard' && (
               <DashboardMitra
                 profile={profile}
-                onNavigateToProducts={() => setActiveTab('list-produk')}
+                onNavigateToProducts={handleNavigateToProducts}
                 onNavigateToNewProduct={handleNewProduct}
                 onNavigateToComplaints={() => setActiveTab('komplain')}
                 onNavigateToProfile={() => setActiveTab('profil-toko')}
@@ -611,8 +715,15 @@ function AppContent() {
                 onNewProduct={handleNewProduct}
                 onDeleteProduct={handleDeleteProduct}
                 onArchiveProduct={handleArchiveProduct}
+                onSubmitReview={handleSubmitReviewFromList}
+                onCancelReview={handleCancelReview}
+                onRefresh={handleRefreshProducts}
                 userRole={profile.role}
                 isLoading={isLoadingProducts}
+                onOpenCurationTab={(productId) => {
+                  setCurationTargetProductId(productId || null);
+                  setActiveTab('kurasi-produk');
+                }}
               />
             )}
 
@@ -624,6 +735,8 @@ function AppContent() {
                 onSave={handleSaveProduct}
                 onBack={() => setActiveTab('list-produk')}
                 setHasUnsavedChanges={setHasUnsavedChanges}
+                onSubmitReviewSuccess={(id) => markProductStatus(id, 'pending_review')}
+                onCancelReviewSuccess={(id) => markProductStatus(id, 'draft')}
               />
             )}
 
@@ -639,7 +752,7 @@ function AppContent() {
               <StoreAppearanceStudio
                 profile={profile}
                 onUpdateProfile={(updated) => setProfile(updated)}
-                onNavigateToProducts={() => setActiveTab('list-produk')}
+                onNavigateToProducts={handleNavigateToProducts}
               />
             )}
 
@@ -650,6 +763,24 @@ function AppContent() {
                 onUpdateProfile={(updated) => setProfile(updated)}
                 onNavigateToAppearance={() => setActiveTab('tampilan-toko')}
               />
+            )}
+
+            {activeTab === 'integrasi-ai' && (
+              <AiIntegrationTab profile={profile} />
+            )}
+
+            {activeTab === 'kurasi-produk' && isSuperAdminOrAdmin && (
+              <ProductCuration
+                onProductCurated={() => {
+                  fetchProductsList();
+                  fetchCurationBadges();
+                }}
+                initialProductId={curationTargetProductId}
+              />
+            )}
+
+            {(activeTab === 'persetujuan-seller' || (activeTab as string) === 'kurasi-seller') && (isSuperAdmin || isPartnershipManager) && (
+              <SellerApprovalList onSellerUpdated={fetchCurationBadges} />
             )}
           </Suspense>
         </div>

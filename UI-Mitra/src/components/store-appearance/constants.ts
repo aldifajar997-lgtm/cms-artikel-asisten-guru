@@ -85,6 +85,64 @@ export const PRESET_THEMES: Record<string, {
       ...BASE_EXTENSIONS
     }
   },
+  'scandi-minimalist': {
+    name: 'Scandinavian Boho',
+    description: 'Estetika flat 2D organik Skandinavia dengan palet sage, terracotta & kanvas krem lapang',
+    badge: 'Favorit',
+    config: {
+      preset: 'scandi-minimalist',
+      background: {
+        type: 'image',
+        value: '#fdfbf7',
+        imageUrl: '/background-appearance/01-scandi-organic-waves.webp'
+      },
+      button: {
+        style: 'fill',
+        radius: 'rounded',
+        bgColor: '#0D5B52',
+        textColor: '#ffffff',
+        borderColor: null
+      },
+      typography: {
+        fontFamily: 'Outfit',
+        headingColor: '#1c1917',
+        bioColor: '#57534e',
+        cardStyle: 'none'
+      },
+      catalogLayout: 'grid',
+      socialLinksStyle: 'colored',
+      ...BASE_EXTENSIONS
+    }
+  },
+  'scandi-botanical': {
+    name: 'Nordic Sun & Flora',
+    description: 'Lengkungan matahari terbit & dedaunan hangat untuk nuansa materi edukasi ramah',
+    badge: 'Hangat',
+    config: {
+      preset: 'scandi-botanical',
+      background: {
+        type: 'image',
+        value: '#fdfbf7',
+        imageUrl: '/background-appearance/02-scandi-sun-botanical.webp'
+      },
+      button: {
+        style: 'shadow-soft',
+        radius: 'pill',
+        bgColor: '#c2410c',
+        textColor: '#ffffff',
+        borderColor: null
+      },
+      typography: {
+        fontFamily: 'Plus Jakarta Sans',
+        headingColor: '#1c1917',
+        bioColor: '#78350f',
+        cardStyle: 'none'
+      },
+      catalogLayout: 'grid',
+      socialLinksStyle: 'colored',
+      ...BASE_EXTENSIONS
+    }
+  },
   'minimal-slate': {
     name: 'Minimalist Clean White',
     description: 'Kanvas putih bersih & modern layaknya galeri karya profesional',
@@ -218,3 +276,163 @@ export const SOLID_OPTIONS = [
 ];
 
 export const HEX_COLOR_REGEX = /^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})$/;
+
+export interface PresetWallpaper {
+  id: string;
+  name: string;
+  category: 'Scandinavian 2D' | 'Studio & Seni';
+  badge: string;
+  description: string;
+  thumbnailUrl: string;
+  imageUrl: string;
+  fallbackColor: string;
+  recommendedHeadingColor: string;
+  recommendedBioColor: string;
+  recommendedCardStyle?: 'none' | 'glass' | 'solid' | 'soft';
+}
+
+export const PRESET_WALLPAPERS: PresetWallpaper[] = [
+  {
+    id: 'scandi-organic-waves',
+    name: 'Scandi Organic Waves',
+    category: 'Scandinavian 2D',
+    badge: 'Favorit',
+    description: 'Kurva organik dinamis khas seni Matisse / Scandinavian Boho palet sage, terracotta & mustard',
+    thumbnailUrl: '/background-appearance/01-scandi-organic-waves.webp',
+    imageUrl: '/background-appearance/01-scandi-organic-waves.webp',
+    fallbackColor: '#fdfbf7',
+    recommendedHeadingColor: '#1c1917',
+    recommendedBioColor: '#57534e',
+    recommendedCardStyle: 'none'
+  },
+  {
+    id: 'scandi-sun-botanical',
+    name: 'Nordic Sun & Flora',
+    category: 'Scandinavian 2D',
+    badge: 'Hangat',
+    description: 'Lengkungan matahari terbit & dedaunan hangat untuk nuansa ramah materi edukasi',
+    thumbnailUrl: '/background-appearance/02-scandi-sun-botanical.webp',
+    imageUrl: '/background-appearance/02-scandi-sun-botanical.webp',
+    fallbackColor: '#fdfbf7',
+    recommendedHeadingColor: '#1c1917',
+    recommendedBioColor: '#78350f',
+    recommendedCardStyle: 'none'
+  },
+  {
+    id: 'scandi-pebbles-teal',
+    name: 'Zen River Stones',
+    category: 'Scandinavian 2D',
+    badge: 'Resmi',
+    description: 'Batu sungai organik beraksen deep teal khas Asisten Guru, sage, & oker hangat',
+    thumbnailUrl: '/background-appearance/03-scandi-pebbles-teal.webp',
+    imageUrl: '/background-appearance/03-scandi-pebbles-teal.webp',
+    fallbackColor: '#f8fafc',
+    recommendedHeadingColor: '#0f172a',
+    recommendedBioColor: '#334155',
+    recommendedCardStyle: 'none'
+  },
+  {
+    id: 'scandi-hills-arch',
+    name: 'Scandinavian Hills',
+    category: 'Scandinavian 2D',
+    badge: 'Tenang',
+    description: 'Pemandangan bukit landai berlapis & jendela lengkung minimalis bernuansa damai',
+    thumbnailUrl: '/background-appearance/04-scandi-hills-arch.webp',
+    imageUrl: '/background-appearance/04-scandi-hills-arch.webp',
+    fallbackColor: '#fdfbf7',
+    recommendedHeadingColor: '#1c1917',
+    recommendedBioColor: '#57534e',
+    recommendedCardStyle: 'none'
+  },
+  {
+    id: 'scandi-modern-curves',
+    name: 'Modern Nordic Flora',
+    category: 'Scandinavian 2D',
+    badge: 'Estetik',
+    description: 'Blok lengkung asimetris modern yang dipadukan dengan ilustrasi garis botani estetik',
+    thumbnailUrl: '/background-appearance/05-scandi-modern-curves.webp',
+    imageUrl: '/background-appearance/05-scandi-modern-curves.webp',
+    fallbackColor: '#fdfbf7',
+    recommendedHeadingColor: '#1c1917',
+    recommendedBioColor: '#57534e',
+    recommendedCardStyle: 'none'
+  },
+  {
+    id: 'flat-bauhaus-arches',
+    name: 'Bauhaus Geometric 2D',
+    category: 'Scandinavian 2D',
+    badge: 'Modern',
+    description: 'Bingkai geometris busur 2D datar presisi bernuansa forest teal dan sandstone',
+    thumbnailUrl: '/background-appearance/06-flat-2d-bauhaus-arches.webp',
+    imageUrl: '/background-appearance/06-flat-2d-bauhaus-arches.webp',
+    fallbackColor: '#fdfbf7',
+    recommendedHeadingColor: '#0f172a',
+    recommendedBioColor: '#334155',
+    recommendedCardStyle: 'none'
+  },
+  {
+    id: 'emerald-scholar-luxury',
+    name: 'Emerald Glass Ribbon',
+    category: 'Studio & Seni',
+    badge: 'Signature',
+    description: 'Kurva kaca zamrud elegan & mewah standar resmi Asisten Guru',
+    thumbnailUrl: '/background-appearance/07-emerald-scholar-signature.webp',
+    imageUrl: '/background-appearance/07-emerald-scholar-signature.webp',
+    fallbackColor: '#073832',
+    recommendedHeadingColor: '#064e3b',
+    recommendedBioColor: '#047857',
+    recommendedCardStyle: 'glass'
+  },
+  {
+    id: 'academic-navy-tech',
+    name: 'Academic Blueprint',
+    category: 'Studio & Seni',
+    badge: 'Formal',
+    description: 'Garis isometrik cetak biru modern untuk sains, IT & MIPA',
+    thumbnailUrl: '/background-appearance/08-academic-navy-tech.webp',
+    imageUrl: '/background-appearance/08-academic-navy-tech.webp',
+    fallbackColor: '#0f172a',
+    recommendedHeadingColor: '#1e3a8a',
+    recommendedBioColor: '#2563eb',
+    recommendedCardStyle: 'glass'
+  },
+  {
+    id: 'fluid-pastel-waves',
+    name: 'Fluid Silk Pastel',
+    category: 'Studio & Seni',
+    badge: 'Dinamis',
+    description: 'Pita sutra dinamis gradasi pastel sage, peach & lavender',
+    thumbnailUrl: '/background-appearance/09-fluid-pastel-waves.webp',
+    imageUrl: '/background-appearance/09-fluid-pastel-waves.webp',
+    fallbackColor: '#f8fafc',
+    recommendedHeadingColor: '#1c1917',
+    recommendedBioColor: '#475569',
+    recommendedCardStyle: 'soft'
+  },
+  {
+    id: 'minimalist-studio-linen',
+    name: 'Minimalist Studio Linen',
+    category: 'Studio & Seni',
+    badge: 'Netral',
+    description: 'Kain linen jatuh elegan dengan bayangan jendela pagi yang tenang',
+    thumbnailUrl: '/background-appearance/10-minimalist-studio-linen.webp',
+    imageUrl: '/background-appearance/10-minimalist-studio-linen.webp',
+    fallbackColor: '#f5f5f4',
+    recommendedHeadingColor: '#1c1917',
+    recommendedBioColor: '#57534e',
+    recommendedCardStyle: 'none'
+  },
+  {
+    id: 'warm-paper-botanical',
+    name: 'Warm Paper & Botanicals',
+    category: 'Studio & Seni',
+    badge: 'Kreatif',
+    description: 'Tekstur kertas seni dengan ornamen cat air floral alami hangat',
+    thumbnailUrl: '/background-appearance/11-warm-paper-botanical.webp',
+    imageUrl: '/background-appearance/11-warm-paper-botanical.webp',
+    fallbackColor: '#fdfbf7',
+    recommendedHeadingColor: '#451a03',
+    recommendedBioColor: '#78350f',
+    recommendedCardStyle: 'none'
+  }
+];

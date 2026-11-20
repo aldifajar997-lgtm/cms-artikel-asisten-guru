@@ -10,3 +10,4 @@ packages:
   - 'UI'
   - 'UI-Mitra'
   - 'worker-mitra-asisten-guru'
+  - 'worker-seo-asisten-guru'

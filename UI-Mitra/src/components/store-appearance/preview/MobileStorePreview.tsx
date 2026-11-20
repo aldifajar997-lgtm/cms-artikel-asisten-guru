@@ -112,7 +112,7 @@ export const MobileStorePreview: React.FC<MobileStorePreviewProps> = ({
         <div className="text-[11px] leading-snug">
           <span className="font-bold text-stone-900 block">Direct Hub Checkout Terintegrasi</span>
           <span className="text-stone-600">
-            Setiap klik produk atau tombol Beli mengarahkan pembeli langsung ke halaman Product Detail di Asisten Guru Hub (<code className="font-mono text-brand-teal font-bold">/toko?item=...</code>) untuk transaksi instan.
+            Setiap klik produk atau tombol Beli mengarahkan pembeli langsung ke halaman Product Detail di Asisten Guru Hub (<code className="font-mono text-brand-teal font-bold">/toko/produk/...</code>) untuk transaksi instan.
           </span>
         </div>
       </div>
@@ -132,7 +132,7 @@ export const MobileStorePreview: React.FC<MobileStorePreviewProps> = ({
             className="absolute inset-0 pointer-events-none transition-all duration-300"
             style={{
               backgroundImage: appearance.background.type === 'image' && appearance.background.imageUrl
-                ? `linear-gradient(to bottom, rgba(15, 23, 42, 0.20) 0%, rgba(15, 23, 42, 0.50) 100%), url("${getMediaUrl(appearance.background.imageUrl)}")`
+                ? `${appearance.typography.headingColor === '#ffffff' ? 'linear-gradient(to bottom, rgba(15, 23, 42, 0.25) 0%, rgba(15, 23, 42, 0.55) 100%), ' : 'linear-gradient(to bottom, rgba(255, 255, 255, 0.05) 0%, rgba(0, 0, 0, 0.12) 100%), '}url("${getMediaUrl(appearance.background.imageUrl)}")`
                 : appearance.background.type === 'gradient'
                 ? appearance.background.value
                 : 'none',
@@ -496,7 +496,7 @@ export const MobileStorePreview: React.FC<MobileStorePreviewProps> = ({
                   }
 
                   const coverUrl = featuredProductItem.cover_image_key ? `/api/media/${featuredProductItem.cover_image_key}` : null;
-                  const detailUrl = `https://asisten-guru.id/toko?item=${encodeURIComponent(featuredProductItem.slug || featuredProductItem.id)}`;
+                  const detailUrl = `https://asisten-guru.id/toko/produk/${encodeURIComponent(featuredProductItem.slug || featuredProductItem.id)}`;
 
                   return (
                     <div key="featured_product" className="space-y-1.5">
@@ -507,7 +507,7 @@ export const MobileStorePreview: React.FC<MobileStorePreviewProps> = ({
                         </span>
                       </div>
 
-                      <div className="bg-black/40 backdrop-blur-xl border border-amber-400/60 rounded-2xl p-3 shadow-xl flex items-center gap-3">
+                      <div className={`bg-black/40 backdrop-blur-xl border border-amber-400/60 rounded-2xl p-3 shadow-xl flex items-center gap-3 ${getFeaturedAnimationClass(appearance.featuredProduct.animationStyle)}`}>
                         {coverUrl && (
                           <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-xl overflow-hidden bg-black/60 shrink-0 border border-white/10">
                             <img src={getMediaUrl(coverUrl)} alt={featuredProductItem.title} className="w-full h-full object-cover" />
@@ -531,10 +531,10 @@ export const MobileStorePreview: React.FC<MobileStorePreviewProps> = ({
                             href={detailUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-stone-950 font-bold text-[11px] uppercase tracking-wider transition shadow-xs cursor-pointer no-underline"
+                            className="store-buy-btn inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-stone-950 font-bold text-[11px] uppercase tracking-wider transition shadow-xs cursor-pointer no-underline"
                           >
                             <span>Beli Modul Ini</span>
-                            <ArrowUpRight className="w-3 h-3" />
+                            <ArrowUpRight className="w-3 h-3 store-buy-arrow" />
                           </a>
                         </div>
                       </div>
@@ -635,9 +635,10 @@ export const MobileStorePreview: React.FC<MobileStorePreviewProps> = ({
                             ? 'space-y-1.5'
                             : 'space-y-2.5'
                         }>
-                          {displayedProducts.map((p) => {
+                          {displayedProducts.map((p, idx) => {
                             const coverUrl = p.cover_image_key ? `/api/media/${p.cover_image_key}` : null;
-                            const productDetailUrl = `https://asisten-guru.id/toko?item=${encodeURIComponent(p.slug || p.id)}`;
+                            const productDetailUrl = `https://asisten-guru.id/toko/produk/${encodeURIComponent(p.slug || p.id)}`;
+                            const sheenDelayClass = idx % 4 === 0 ? '' : `store-buy-btn--delay-${idx % 4}`;
                             
                             if (appearance.catalogLayout === 'grid') {
                               return (
@@ -673,11 +674,11 @@ export const MobileStorePreview: React.FC<MobileStorePreviewProps> = ({
                                       Rp {p.price.toLocaleString('id-ID')}
                                     </span>
                                     <div
-                                      className={`w-full py-1.5 text-[10px] font-bold transition flex items-center justify-center gap-1 group-hover:brightness-110 shadow-xs ${getButtonRadiusClass(appearance.button.radius)}`}
+                                      className={`store-buy-btn ${sheenDelayClass} w-full py-1.5 text-[10px] font-bold transition flex items-center justify-center gap-1 group-hover:brightness-110 shadow-xs ${getButtonRadiusClass(appearance.button.radius)}`}
                                       style={getButtonStyleProps(appearance.button)}
                                     >
                                       <span>Beli Sekarang</span>
-                                      <ArrowUpRight className="w-2.5 h-2.5" />
+                                      <ArrowUpRight className="w-2.5 h-2.5 store-buy-arrow" />
                                     </div>
                                   </div>
                                 </a>
@@ -714,11 +715,11 @@ export const MobileStorePreview: React.FC<MobileStorePreviewProps> = ({
                                   </div>
 
                                   <div
-                                    className={`py-1 px-2.5 text-[9px] font-extrabold shrink-0 transition flex items-center gap-1 group-hover:brightness-110 shadow-xs ${getButtonRadiusClass(appearance.button.radius)}`}
+                                    className={`store-buy-btn ${sheenDelayClass} py-1 px-2.5 text-[9px] font-extrabold shrink-0 transition flex items-center gap-1 group-hover:brightness-110 shadow-xs ${getButtonRadiusClass(appearance.button.radius)}`}
                                     style={getButtonStyleProps(appearance.button)}
                                   >
                                     <span>Beli</span>
-                                    <ArrowUpRight className="w-2.5 h-2.5" />
+                                    <ArrowUpRight className="w-2.5 h-2.5 store-buy-arrow" />
                                   </div>
                                 </a>
                               );
@@ -755,11 +756,11 @@ export const MobileStorePreview: React.FC<MobileStorePreviewProps> = ({
                                 </div>
 
                                 <div
-                                  className={`py-1.5 px-3 text-[10px] font-bold shrink-0 transition flex items-center gap-1 group-hover:brightness-110 shadow-xs ${getButtonRadiusClass(appearance.button.radius)}`}
+                                  className={`store-buy-btn ${sheenDelayClass} py-1.5 px-3 text-[10px] font-bold shrink-0 transition flex items-center gap-1 group-hover:brightness-110 shadow-xs ${getButtonRadiusClass(appearance.button.radius)}`}
                                   style={getButtonStyleProps(appearance.button)}
                                 >
                                   <span>Beli</span>
-                                  <ArrowUpRight className="w-2.5 h-2.5" />
+                                  <ArrowUpRight className="w-2.5 h-2.5 store-buy-arrow" />
                                 </div>
                               </a>
                             );

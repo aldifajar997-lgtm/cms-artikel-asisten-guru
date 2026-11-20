@@ -1,91 +1,117 @@
 import React, { useState } from 'react';
 import { 
   FileText, Layers, Plus, Menu, X, Users, LogOut, 
-  BookOpen, Settings, LayoutDashboard, ShoppingBag, 
-  DollarSign, UserCheck, Scale, FileCheck
+  BookOpen, Settings, LayoutDashboard, UserCheck, Scale, DollarSign,
+  ShoppingBag, FileCheck, Bot
 } from 'lucide-react';
 import { UserProfile } from '../types';
 import { getMediaUrl } from '../utils/mediaUrl';
 
-export type ActiveTab = 'dashboard' | 'buat-artikel' | 'list-artikel' | 'pengaturan-kategori' | 'pengaturan-profile' | 'pengaturan-user' | 'glosarium' | 'pengaturan-situs' | 'list-produk' | 'buat-produk' | 'kurasi-produk' | 'pengaturan-pendapatan' | 'persetujuan-seller' | 'pengaturan-legal';
+export type ActiveTab = 'dashboard' | 'buat-artikel' | 'list-artikel' | 'persetujuan-penulis' | 'pengaturan-kategori' | 'pengaturan-profile' | 'pengaturan-user' | 'glosarium' | 'pengaturan-situs' | 'list-produk' | 'buat-produk' | 'kurasi-produk' | 'pengaturan-pendapatan' | 'persetujuan-seller' | 'pengaturan-legal' | 'integrasi-ai';
 
 interface NavigationProps {
   activeTab: ActiveTab;
   onSelectTab: (tab: ActiveTab) => void;
   onNewArticle: () => void;
+  onNewProduct?: () => void;
   onLogout: () => void;
   profile: UserProfile;
   articleCount: number;
-  curationCount?: number;
+  pendingArticleCurationCount?: number;
+  revisionArticleCount?: number;
+  pendingWriterCount?: number;
+  productCount?: number;
+  productCurationCount?: number;
 }
 
 export const Navigation: React.FC<NavigationProps> = ({
   activeTab,
   onSelectTab,
   onNewArticle,
+  onNewProduct,
   onLogout,
   profile,
   articleCount,
-  curationCount,
+  pendingArticleCurationCount,
+  revisionArticleCount,
+  pendingWriterCount,
+  productCount,
+  productCurationCount,
 }) => {
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const roles = profile.role ? profile.role.split(',').map(r => r.trim().toLowerCase()) : [];
   const isSuperAdmin = roles.includes('super admin') || roles.includes('super_admin');
-  const isAdminOrEditor = isSuperAdmin || roles.includes('admin') || roles.includes('editor');
-  const isWriter = roles.includes('writer');
-  const isSeller = roles.includes('seller');
+  const isAdmin = isSuperAdmin || roles.includes('admin');
+  const isPureEditor = !isAdmin && roles.includes('editor');
+  const isEditor = isAdmin || roles.includes('editor');
+  const isWriter = isSuperAdmin || isAdmin || isEditor || roles.includes('writer') || roles.includes('penulis') || profile.writerStatus === 'approved';
   
-  const canSeeArticles = isAdminOrEditor || isWriter;
-  const canSeeProducts = isAdminOrEditor || isSeller;
+  const canSeeArticles = isSuperAdmin || isAdmin || isEditor || isWriter;
 
-  const navItems: Array<{ id: ActiveTab; label: string; icon: React.ElementType; badge?: number }> = [
+  const navItems: Array<{ id: ActiveTab; label: string; icon: React.ElementType; badge?: string | number; badgeVariant?: 'amber' | 'rose' | 'default' }> = [
     {
       id: 'dashboard' as ActiveTab,
       label: 'Dashboard',
       icon: LayoutDashboard,
-    }
+    },
   ];
 
   if (canSeeArticles) {
+    const showPendingBadge = isEditor && (pendingArticleCurationCount || 0) > 0;
+    const showRevisionBadge = !isEditor && (revisionArticleCount || 0) > 0;
     navItems.push({
       id: 'list-artikel' as ActiveTab,
       label: 'List Artikel',
       icon: FileText,
-      badge: articleCount,
+      badge: showPendingBadge 
+        ? `${pendingArticleCurationCount} antre` 
+        : showRevisionBadge 
+        ? `${revisionArticleCount} revisi`
+        : articleCount,
+      badgeVariant: showPendingBadge ? 'amber' : showRevisionBadge ? 'rose' : 'default',
     });
   }
 
+  // Kurasi & Persetujuan Penulis Baru: Untuk Editor, Admin, dan Super Admin
+  const isCurator = isEditor || isAdmin || isSuperAdmin;
+  if (isCurator) {
+    navItems.push({
+      id: 'persetujuan-penulis' as ActiveTab,
+      label: 'Persetujuan Penulis',
+      icon: UserCheck,
+      badge: pendingWriterCount && pendingWriterCount > 0 ? `${pendingWriterCount} baru` : undefined,
+      badgeVariant: 'amber',
+    });
+  }
+
+  // Produk Digital & Kurasi Produk: Khusus Admin dan Super Admin
+  const canSeeProducts = isSuperAdmin || isAdmin;
   if (canSeeProducts) {
     navItems.push({
       id: 'list-produk' as ActiveTab,
       label: 'Produk Digital',
       icon: ShoppingBag,
+      badge: productCount,
     });
-  }
-
-  const isSuperAdminOrAdmin = isSuperAdmin || roles.includes('admin');
-
-  if (isSuperAdminOrAdmin) {
     navItems.push({
       id: 'kurasi-produk' as ActiveTab,
       label: 'Kurasi Produk',
       icon: FileCheck,
-      badge: curationCount,
+      badge: productCurationCount && productCurationCount > 0 ? `${productCurationCount} antre` : undefined,
+      badgeVariant: 'amber',
     });
   }
 
-  if (isSuperAdmin) {
-    navItems.push({
-      id: 'persetujuan-seller' as ActiveTab,
-      label: 'Persetujuan Seller',
-      icon: UserCheck,
-    });
+  if (isSuperAdmin || isAdmin) {
     navItems.push({
       id: 'pengaturan-kategori' as ActiveTab,
       label: 'Pengaturan Kategori',
       icon: Layers,
     });
+  }
+
+  if (isSuperAdmin) {
     navItems.push({
       id: 'pengaturan-user' as ActiveTab,
       label: 'Pengaturan User',
@@ -97,13 +123,18 @@ export const Navigation: React.FC<NavigationProps> = ({
       icon: DollarSign,
     });
     navItems.push({
+      id: 'persetujuan-seller' as ActiveTab,
+      label: 'Persetujuan Seller',
+      icon: UserCheck,
+    });
+    navItems.push({
       id: 'pengaturan-legal' as ActiveTab,
       label: 'Dokumen Legal',
       icon: Scale,
     });
   }
 
-  // Pengaturan Situs (logo, judul, deskripsi) — untuk super_admin dan Admin
+  // Pengaturan Situs (logo, judul, deskripsi) — untuk Super Admin dan Admin
   if (isSuperAdmin || roles.includes('admin')) {
     navItems.push({
       id: 'pengaturan-situs' as ActiveTab,
@@ -112,11 +143,18 @@ export const Navigation: React.FC<NavigationProps> = ({
     });
   }
 
-  // Glosarium SEO (dimasukkan ke daftar menu agar sidebar rapi & compact)
+  // Glosarium SEO & SOP Redaksi
   navItems.push({
     id: 'glosarium' as ActiveTab,
-    label: 'Glosarium SEO',
+    label: 'Pedoman & Glosarium',
     icon: BookOpen,
+  });
+
+  // Integrasi AI & MCP Redaksi
+  navItems.push({
+    id: 'integrasi-ai' as ActiveTab,
+    label: 'Integrasi AI',
+    icon: Bot,
   });
 
   const handleSelect = (tab: ActiveTab) => {
@@ -186,7 +224,7 @@ export const Navigation: React.FC<NavigationProps> = ({
                 SEOAsisten
               </span>
               <span className="text-[10px] font-bold text-teal-600 tracking-wider uppercase">
-                Writer Studio
+                {isPureEditor ? 'Editor Studio' : 'Writer Studio'}
               </span>
             </div>
           </div>
@@ -249,7 +287,11 @@ export const Navigation: React.FC<NavigationProps> = ({
                 {item.badge !== undefined && (
                   <span
                     className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
-                      isActive
+                      item.badgeVariant === 'amber'
+                        ? 'bg-amber-500 text-white shadow-xs font-semibold'
+                        : item.badgeVariant === 'rose'
+                        ? 'bg-rose-500 text-white shadow-xs font-semibold'
+                        : isActive
                         ? 'bg-teal-600 text-white'
                         : 'bg-slate-100 text-slate-600'
                     }`}

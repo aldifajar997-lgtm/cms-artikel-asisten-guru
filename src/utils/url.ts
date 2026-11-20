@@ -8,6 +8,10 @@ export const getSafeFrontendUrl = (envUrl: string | undefined): string => {
     if (url.protocol !== 'http:' && url.protocol !== 'https:') {
       return defaultUrl
     }
+    // Proteksi Anti-Indexing: Jangan pernah kembalikan domain internal/lama *.my.id
+    if (url.hostname.endsWith('.my.id')) {
+      return defaultUrl
+    }
     // Hapus trailing slash jika ada
     return url.origin
   } catch {

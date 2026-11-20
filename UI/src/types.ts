@@ -1,4 +1,52 @@
-export type ArticleStatus = 'draft' | 'published' | 'review' | 'revision';
+export type ArticleStatus = 'draft' | 'pending_review' | 'review' | 'published' | 'revision';
+export type PostRevisionStatus = 'draft' | 'pending_review' | 'revision_requested' | 'approved' | 'rejected';
+
+export interface PostRevision {
+  id: string;
+  postId: string;
+  title: string;
+  slug: string;
+  content: string;
+  excerpt: string;
+  categoryId: string;
+  focusKeyword: string;
+  secondaryKeywords: string[];
+  metaTitle: string;
+  metaDescription: string;
+  seoScore: number;
+  geoScore: number;
+  geoOriginalAngle?: boolean;
+  geoComprehensive?: boolean;
+  wordCount: number;
+  readingTimeMinutes: number;
+  featuredImage?: string;
+  featuredImageAlt?: string;
+  featuredImageCaption?: string;
+  tagIds?: string[];
+  status: PostRevisionStatus;
+  initiatedBy: 'writer' | 'editor';
+  writerSummary?: string | null;
+  editorNotes?: string | null;
+  requestedBy?: string | null;
+  reviewedBy?: string | null;
+  reviewedAt?: string | null;
+  baseVersion?: number;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PostRevisionHistoryItem {
+  id: string;
+  postId: string;
+  status: 'approved' | 'rejected';
+  initiatedBy: 'writer' | 'editor';
+  writerSummary?: string | null;
+  editorNotes?: string | null;
+  reviewedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface Article {
   id: string;
@@ -19,7 +67,9 @@ export interface Article {
   wordCount: number;
   readingTimeMinutes: number;
   viewCount: number;
+  authorId?: string;
   authorName?: string;
+  curationNotes?: string | null;
   createdAt: string;
   updatedAt: string;
   featuredImage?: string;
@@ -27,12 +77,23 @@ export interface Article {
   featuredImageCaption?: string;
   tagIds?: string[];
   sessionMediaKeys?: string[];
+  version?: number;
+  activeRevisionId?: string | null;
+  activeRevisionStatus?: PostRevisionStatus | null;
+  activeRevisionInitiatedBy?: 'writer' | 'editor' | null;
+  activeRevisionNotes?: string | null;
+  activeRevisionSummary?: string | null;
+  activeRevisionUpdatedAt?: string | null;
+  activeRevision?: PostRevision | null;
+  revisionHistory?: PostRevisionHistoryItem[];
 }
 
 export interface Tag {
   id: string;
   name: string;
   slug: string;
+  created_at?: string;
+  article_count?: number;
 }
 
 export interface Category {
@@ -50,6 +111,7 @@ export interface Category {
 }
 
 export interface UserProfile {
+  id?: string;
   name: string;
   role: string;
   email: string;
@@ -64,11 +126,34 @@ export interface UserProfile {
   monthlyArticleGoal: number;
   monthlyWordGoal: number;
   portfolioUrl: string;
+  writerStatus?: 'none' | 'pending' | 'approved' | 'rejected' | 'suspended';
+  writerRejectionReason?: string;
+  phoneNumber?: string;
   socialLinkedin?: string;
   socialTwitter?: string;
   socialInstagram?: string;
   socialFacebook?: string;
   socialTiktok?: string;
+  mcpBlacklisted?: boolean;
+  mcpBlacklistReason?: string | null;
+}
+
+export interface WriterApplicant {
+  id: string;
+  email: string;
+  name: string | null;
+  avatar_url?: string | null;
+  phone_number?: string | null;
+  bio?: string | null;
+  primary_niche?: string | null;
+  portfolio_url?: string | null;
+  writing_sample_url?: string | null;
+  writing_experience?: string | null;
+  writing_motivation?: string | null;
+  writer_status: 'none' | 'pending' | 'approved' | 'rejected' | 'suspended';
+  writer_applied_at?: string | null;
+  writer_approved_at?: string | null;
+  writer_rejection_reason?: string | null;
 }
 
 export interface SEOCheckItem {
@@ -98,6 +183,10 @@ export interface UserAdmin {
   role?: string;
   is_active: number;
   created_at: string;
+  mcp_blacklisted?: number;
+  mcp_blacklisted_at?: string | null;
+  mcp_blacklist_reason?: string | null;
+  mcp_active_keys_count?: number;
 }
 
 export interface Role {
@@ -119,6 +208,10 @@ export interface ArticleStats {
   avgScore: number;
   avgGeoScore: number;
   publishedCount: number;
+  pendingCurationCount?: number;
+  revisionCount?: number;
+  pendingRevisionCount?: number;
+  requestedRevisionCount?: number;
   draftCount: number;
 }
 
@@ -158,6 +251,7 @@ export interface Product {
   reviewed_at?: string | null;
   reviewed_by?: string | null;
   created_at: string;
+  session_media_keys?: string[];
 }
 
 export interface SellerApplicant {
@@ -250,6 +344,7 @@ export interface EditorialReviewItem {
   updated_at: string;
   author_name?: string;
   author_avatar_url?: string;
+  is_revision_update?: boolean;
 }
 
 export interface AuthorLeaderboardItem {
@@ -291,13 +386,40 @@ export interface RoleProfileData {
   is_editor: boolean;
   is_seller: boolean;
   is_writer: boolean;
-  primary_role: 'super_admin' | 'admin' | 'editor' | 'seller' | 'writer';
+  is_partnership_manager?: boolean;
+  primary_role: 'super_admin' | 'admin' | 'editor' | 'seller' | 'writer' | 'partnership_manager';
+}
+
+export interface PartnershipDeskData {
+  pending_sellers_count: number;
+  pending_products_count: number;
+  active_sellers_count: number;
+  pending_sellers_queue: Array<{
+    id: string;
+    name: string | null;
+    email: string;
+    avatar_url: string | null;
+    store_name: string | null;
+    primary_niche: string | null;
+    seller_applied_at: string | null;
+  }>;
+  pending_products_queue: Array<{
+    id: string;
+    title: string;
+    slug: string;
+    price: number;
+    submitted_for_review_at: string | null;
+    author_name: string | null;
+    store_name: string | null;
+    author_avatar: string | null;
+  }>;
 }
 
 export interface DashboardAnalytics {
   role_profile?: RoleProfileData;
   executive_metrics?: ExecutiveMetrics | null;
   editorial_desk?: EditorialDeskData | null;
+  partnership_desk?: PartnershipDeskData | null;
   creator_goals?: CreatorGoalsData | null;
   seller_metrics?: SellerMetricsData | null;
   articles: {
@@ -317,6 +439,8 @@ export interface DashboardAnalytics {
     total_products: number;
     published_count: number;
     draft_count: number;
+    pending_review_count?: number;
+    revision_count?: number;
     archived_count: number;
     total_views: number;
     total_sales: number;

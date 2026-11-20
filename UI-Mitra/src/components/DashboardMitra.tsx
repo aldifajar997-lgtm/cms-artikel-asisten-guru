@@ -3,7 +3,7 @@ import {
   Package, ShoppingCart, TrendingUp, DollarSign, CreditCard, 
   Percent, AlertCircle, History, Landmark, GraduationCap, CheckCircle2, 
   Clock, ArrowUpRight, ExternalLink, ShieldCheck, RefreshCw, Eye, AlertTriangle,
-  Star, Calendar, Filter, Phone
+  Star, Calendar, Filter, Phone, Sparkles, Gift, ChevronRight
 } from 'lucide-react';
 import { UserProfile, EarningsSummary, WithdrawalRequest, SellerDashboardAnalytics, TopProduct, FeePolicy } from '../types';
 import api, { handleApiError } from '../utils/api';
@@ -75,7 +75,7 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
     setLoadingEarnings(true);
     try {
       const [analyticsRes, summaryRes, withdrawalsRes] = await Promise.allSettled([
-        api.get(`/dashboard/analytics?period=${period}`),
+        api.get(`/dashboard/analytics?period=${period}&scope=seller`),
         api.get('/earnings/summary'),
         api.get('/earnings/withdrawals')
       ]);
@@ -90,6 +90,9 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
         }
         if (summaryRes.value.data?.current_fee_policy) {
           setFeePolicy(summaryRes.value.data.current_fee_policy);
+          try {
+            localStorage.setItem('cached_fee_policy', JSON.stringify(summaryRes.value.data.current_fee_policy));
+          } catch {}
         }
       }
 
@@ -123,11 +126,51 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
     }
   };
 
+  const normalizeToUtcIso = (rawDate: string): string => {
+    const trimmed = rawDate.trim();
+    if (trimmed.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(trimmed)) {
+      return trimmed;
+    }
+    return trimmed.replace(' ', 'T') + 'Z';
+  };
+
+  const formatPromoDate = (dateStr: string | null) => {
+    if (!dateStr) return 'Permanen (Tanpa Batas Waktu)';
+    try {
+      const utcNormalized = normalizeToUtcIso(dateStr);
+      const d = new Date(utcNormalized);
+      if (isNaN(d.getTime())) return dateStr;
+      return d.toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' }) + ' ' +
+        d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) + ' WIB';
+    } catch {
+      return dateStr;
+    }
+  };
+
+  const getPromoRemainingDays = (validUntil: string | null) => {
+    if (!validUntil) return null;
+    try {
+      const utcNormalized = normalizeToUtcIso(validUntil);
+      const target = new Date(utcNormalized).getTime();
+      if (isNaN(target)) return null;
+      const now = new Date().getTime();
+      const diffMs = target - now;
+      if (diffMs <= 0) return 'Berakhir hari ini';
+      const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+      if (diffDays === 1) return 'Tersisa 1 hari lagi';
+      return `Tersisa ${diffDays} hari lagi`;
+    } catch {
+      return null;
+    }
+  };
+
   // Type-coerced fallback metrics
   const productData = {
     total_products: Number(analytics?.products?.total_products) || 0,
     published_count: Number(analytics?.products?.published_count) || 0,
     draft_count: Number(analytics?.products?.draft_count) || 0,
+    pending_review_count: Number(analytics?.products?.pending_review_count) || 0,
+    revision_count: Number(analytics?.products?.revision_count) || 0,
     archived_count: Number(analytics?.products?.archived_count) || 0,
     total_views: Number(analytics?.traffic?.total_views && analytics.traffic.total_views > 0
       ? analytics.traffic.total_views 
@@ -143,6 +186,8 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
     paid_out: Number(summary?.paid_out ?? analytics?.products?.paid_out) || 0,
     status_distribution: analytics?.products?.status_distribution || [
       { name: 'Terpublikasi', value: 0, color: '#0D5B52' },
+      { name: 'Menunggu Kurasi', value: 0, color: '#6366f1' },
+      { name: 'Perlu Revisi', value: 0, color: '#f43f5e' },
       { name: 'Draf', value: 0, color: '#f59e0b' },
       { name: 'Diarsipkan', value: 0, color: '#a8a29e' }
     ],
@@ -163,14 +208,17 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
   };
 
   // Safe percentage calculations
-  const totalGross = Number(summary?.total_gross) || productData.total_gross_revenue;
+  const lifetimeSales = Number(summary?.total_transactions ?? analytics?.products?.lifetime_sales) || 0;
+  const totalGross = Number(summary?.total_gross ?? analytics?.products?.lifetime_gross_revenue) || productData.total_gross_revenue;
   const totalAdminFee = Number(summary?.total_admin_fee) || 0;
-  const totalNet = Number(summary?.total_net) || productData.total_net_revenue;
+  const totalNet = Number(summary?.total_net ?? analytics?.products?.lifetime_net_revenue) || productData.total_net_revenue;
   const holdingPayout = Number(summary?.holding_payout) || 0;
   const holdingCount = Number(summary?.holding_count) || 0;
   const availablePayout = Number(summary?.available_payout ?? summary?.pending_payout) || productData.pending_payout;
   const pendingPayout = availablePayout;
   const processingPayout = Number(summary?.processing_payout) || 0;
+  const paidOut = Number(summary?.paid_out ?? analytics?.products?.paid_out) || 0;
+  const transferredCount = Number(summary?.transferred_count) || 0;
 
   // Persentase potongan platform dan hak seller
   const actualFeePercent = calculateFeePercentage(
@@ -182,7 +230,7 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
 
   // Rasio Konversi Riil (CVR)
   const dynamicCVR = calculateConversionRate(productData.total_sales, productData.total_views);
-  const conversionRate = analytics?.seller_metrics?.conversion_rate != null && analytics.seller_metrics.conversion_rate > 0
+  const conversionRate = analytics?.seller_metrics?.conversion_rate != null
     ? analytics.seller_metrics.conversion_rate
     : dynamicCVR;
 
@@ -197,6 +245,11 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
 
   const sellerName = profile.name ? profile.name.split(' ')[0] : 'Mitra';
 
+  // Format detail rekening bank default dari profil toko
+  const profileBankDetails = (profile.bank_name && profile.bank_account_number)
+    ? `${profile.bank_name} - ${profile.bank_account_number}${profile.bank_account_holder ? ` a/n ${profile.bank_account_holder}` : ''}`
+    : (profile.bankDetails || '');
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8 animate-in fade-in duration-300">
       
@@ -207,12 +260,18 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
         </div>
         <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
           <div>
-            <div className="inline-flex flex-wrap items-center gap-2 px-3 py-1 rounded-full bg-teal-500/20 border border-teal-400/30 text-teal-200 text-xs font-semibold mb-3">
-              <ShieldCheck className="w-3.5 h-3.5 text-teal-300" />
+            <div className={`inline-flex flex-wrap items-center gap-2 px-3 py-1 rounded-full border text-xs font-semibold mb-3 ${
+              feePolicy?.override 
+                ? 'bg-amber-400/20 border-amber-300/40 text-amber-200' 
+                : 'bg-teal-500/20 border-teal-400/30 text-teal-200'
+            }`}>
+              <ShieldCheck className={`w-3.5 h-3.5 ${feePolicy?.override ? 'text-amber-300' : 'text-teal-300'}`} />
               <span>Pusat Niaga Kreator & Mitra Asisten Guru</span>
-              <span className="text-teal-400/60">•</span>
-              <span className="text-teal-300 font-bold">
-                Potongan Platform: {feePolicy ? feePolicy.fee_percent : `${actualFeePercent}%`} (Hak Bersih {actualNetPercent}%)
+              <span className="opacity-60">•</span>
+              <span className={`font-bold ${feePolicy?.override ? 'text-amber-300' : 'text-teal-300'}`}>
+                {feePolicy?.override 
+                  ? `⭐ Promo Komisi Spesial Aktif: Platform ${feePolicy.fee_percent} (Hak Bersih ${feePolicy.creator_share_percent})` 
+                  : `Potongan Platform: ${feePolicy ? feePolicy.fee_percent : `${actualFeePercent}%`} (Hak Bersih ${actualNetPercent}%)`}
               </span>
             </div>
 
@@ -243,6 +302,66 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
           </div>
         </div>
       </div>
+
+      {/* --- Banner Promo Komisi Khusus Mitra (Jika Sedang Aktif) --- */}
+      {feePolicy?.override && (
+        <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-emerald-600 via-teal-700 to-indigo-900 p-6 sm:p-7 text-white shadow-xl shadow-emerald-950/20 border border-emerald-400/40 animate-in slide-in-from-top-2 duration-300">
+          <div className="absolute -top-12 -right-12 w-56 h-56 rounded-full bg-white/10 blur-2xl pointer-events-none"></div>
+          <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-amber-400 text-stone-950 uppercase tracking-wide shadow-sm">
+                  <Sparkles className="w-3.5 h-3.5 text-amber-950 fill-amber-950" /> Promo Komisi Spesial Aktif
+                </span>
+                {getPromoRemainingDays(feePolicy.override.valid_until) && (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-white/20 backdrop-blur-md text-white border border-white/25">
+                    <Clock className="w-3.5 h-3.5 text-amber-300" />
+                    <span>{getPromoRemainingDays(feePolicy.override.valid_until)}</span>
+                  </span>
+                )}
+              </div>
+              <h3 className="text-xl sm:text-2xl font-black tracking-tight text-white flex items-center gap-2">
+                {feePolicy.override.label}
+              </h3>
+              <p className="text-xs sm:text-sm text-emerald-100 max-w-2xl leading-relaxed">
+                Selamat! Akun toko Anda menikmati skema tarif komisi promo khusus. Manfaatkan kesempatan emas ini untuk meningkatkan penjualan dan raih keuntungan maksimal dari setiap produk digital Anda.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 shrink-0">
+              <div className="bg-white/15 backdrop-blur-md border border-white/20 rounded-2xl p-3.5 text-center">
+                <p className="text-[10px] font-bold text-emerald-200 uppercase tracking-wider">Potongan Platform</p>
+                <p className="text-2xl sm:text-3xl font-black text-amber-300 leading-tight my-0.5">{feePolicy.fee_percent}</p>
+                <p className="text-[10px] text-emerald-200">Standar: 15%</p>
+              </div>
+              <div className="bg-white/15 backdrop-blur-md border border-white/20 rounded-2xl p-3.5 text-center">
+                <p className="text-[10px] font-bold text-emerald-200 uppercase tracking-wider">Hak Bersih Anda</p>
+                <p className="text-2xl sm:text-3xl font-black text-white leading-tight my-0.5">{feePolicy.creator_share_percent}</p>
+                <p className="text-[10px] text-emerald-200">Dari harga jual</p>
+              </div>
+              <div className="col-span-2 sm:col-span-1 bg-white/15 backdrop-blur-md border border-white/20 rounded-2xl p-3.5 text-center flex flex-col justify-center">
+                <p className="text-[10px] font-bold text-emerald-200 uppercase tracking-wider">Biaya Transfer WD</p>
+                <p className={`text-lg sm:text-xl font-black leading-tight my-0.5 ${feePolicy.override.waive_disbursement_fee ? 'text-amber-300' : 'text-white'}`}>
+                  {feePolicy.override.waive_disbursement_fee ? 'GRATIS' : 'Rp 2.500'}
+                </p>
+                <p className="text-[10px] text-emerald-200">
+                  {feePolicy.override.waive_disbursement_fee ? 'Bebas biaya transfer' : 'Per penarikan'}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-4 pt-4 border-t border-white/15 flex flex-wrap items-center justify-between text-xs text-emerald-100/90 gap-2">
+            <span className="flex items-center gap-1.5">
+              <Calendar className="w-3.5 h-3.5 text-amber-300" />
+              <span>Masa Berlaku Promo: <strong>{formatPromoDate(feePolicy.override.valid_until)}</strong></span>
+            </span>
+            <span className="text-[11px] text-emerald-200 italic">
+              *Setelah periode promo berakhir, skema bagi hasil otomatis kembali ke tarif normal platform.
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* --- Banner Peringatan Komplain Pembeli Aktif (Jika Ada) --- */}
       {Boolean(summary?.disputed_count && summary.disputed_count > 0) && (
@@ -367,7 +486,13 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
           </div>
           <div className="pt-2.5 mt-2.5 border-t border-stone-100 flex items-center justify-between text-[10.5px]">
             <span className="text-emerald-700 font-bold">{productData.published_count} Terbit</span>
-            <span className="text-stone-400">{productData.draft_count} Draf</span>
+            {productData.pending_review_count > 0 ? (
+              <span className="text-indigo-600 font-bold" title="Produk dalam proses kurasi">{productData.pending_review_count} Kurasi</span>
+            ) : productData.revision_count > 0 ? (
+              <span className="text-rose-600 font-bold" title="Produk perlu revisi catatan kurator">{productData.revision_count} Revisi</span>
+            ) : (
+              <span className="text-stone-400">{productData.draft_count} Draf</span>
+            )}
           </div>
         </div>
 
@@ -456,16 +581,16 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
           </p>
         </div>
 
-        {/* Metrik 6: Rating Toko & Kepuasan Pembeli (Baru) */}
+        {/* Metrik 6: Rating Produk & Kepuasan Pembeli */}
         <div className="bg-amber-50/50 p-4 rounded-3xl border border-amber-200/80 card-shadow card-shadow-hover flex flex-col justify-between">
           <div className="flex items-start justify-between">
             <div>
               <p className="text-[10px] font-bold text-amber-900 uppercase tracking-wider mb-1 flex items-center gap-1">
-                <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-400" /> Rating Toko
+                <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-400" /> Rating Produk
               </p>
               <p className="text-xl sm:text-2xl font-black text-stone-900 leading-tight flex items-center gap-1">
-                <span>{productData.store_rating > 0 ? productData.store_rating.toFixed(1) : '5.0'}</span>
-                <span className="text-xs font-semibold text-stone-400">/ 5.0</span>
+                <span>{productData.store_rating > 0 ? productData.store_rating.toFixed(1) : '-'}</span>
+                <span className="text-xs font-semibold text-stone-400">{productData.store_rating > 0 ? '/ 5.0' : 'Belum diulas'}</span>
               </p>
             </div>
             <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center border border-amber-200">
@@ -473,7 +598,7 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
             </div>
           </div>
           <p className="text-[10.5px] text-amber-800 font-semibold pt-2.5 mt-2.5 border-t border-amber-200/60 truncate">
-            {productData.total_reviews > 0 ? `⭐ ${productData.total_reviews} ulasan terverifikasi` : '⭐ Pelayanan prima'}
+            {productData.total_reviews > 0 ? `⭐ ${productData.total_reviews} ulasan terverifikasi` : 'Belum ada ulasan produk'}
           </p>
         </div>
 
@@ -483,14 +608,21 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
       <div className="bg-white p-6 sm:p-7 rounded-3xl border border-stone-200/80 card-shadow space-y-6">
         <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-4 border-b border-stone-100 pb-5">
           <div>
-            <h2 className="text-base sm:text-lg font-bold text-stone-900 tracking-tight flex items-center gap-2">
-              <div className="w-8 h-8 rounded-xl bg-emerald-50 text-brand-teal flex items-center justify-center border border-emerald-100">
-                <Landmark className="w-4 h-4" />
-              </div>
-              <span>Dompet & Saldo Hasil Penjualan</span>
-            </h2>
+            <div className="flex items-center gap-2">
+              <h2 className="text-base sm:text-lg font-bold text-stone-900 tracking-tight flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-emerald-50 text-brand-teal flex items-center justify-center border border-emerald-100">
+                  <Landmark className="w-4 h-4" />
+                </div>
+                <span>Dompet & Saldo Hasil Penjualan</span>
+              </h2>
+              {feePolicy?.override && (
+                <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black bg-amber-400 text-stone-950 uppercase shadow-xs">
+                  <Sparkles className="w-3 h-3 text-stone-950 fill-stone-950" /> Promo Fee {feePolicy.fee_percent}
+                </span>
+              )}
+            </div>
             <p className="text-xs text-stone-500 mt-1">
-              Rincian omset kotor, potongan admin ({feePolicy?.fee_percent || `${actualFeePercent}%`}), dan saldo siap cair ke rekening Anda.
+              Rincian omset kotor, potongan platform ({feePolicy?.fee_percent || `${actualFeePercent}%`}), dan saldo siap cair ke rekening Anda.
             </p>
           </div>
 
@@ -507,15 +639,15 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
           )}
         </div>
 
-        {/* 6 Kartu Rincian Saldo Dompet */}
+        {/* 7 Kartu Rincian Saldo Dompet */}
         {loadingEarnings ? (
-          <div className="animate-pulse grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-            {[...Array(6)].map((_, i) => (
+          <div className="animate-pulse grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-3">
+            {[...Array(7)].map((_, i) => (
               <div key={i} className="h-24 bg-stone-100 rounded-2xl"></div>
             ))}
           </div>
         ) : (summary || productData.total_sales > 0) ? (
-          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-3">
             
             {/* Omset Kotor */}
             <div className="bg-stone-50/70 p-3.5 rounded-2xl border border-stone-200/80 flex flex-col justify-between">
@@ -523,7 +655,9 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
                 <CreditCard className="w-3.5 h-3.5" /> Omset Kotor
               </p>
               <p className="text-base sm:text-lg font-bold text-stone-900">{formatCurrency(totalGross)}</p>
-              <p className="text-[10px] text-stone-400 mt-1">{productData.total_sales} transaksi sukses</p>
+              <p className="text-[10px] text-stone-400 mt-1">
+                {lifetimeSales > 0 ? `${lifetimeSales} transaksi sukses` : `${productData.total_sales} transaksi sukses`}
+              </p>
             </div>
 
             {/* Potongan Admin Platform */}
@@ -565,7 +699,7 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
               </p>
               <p className="text-base sm:text-lg font-bold text-amber-950">{formatCurrency(holdingPayout)}</p>
               <p className="text-[10px] text-amber-700/80 mt-1 truncate" title="Dana ditahan 3x24 jam sejak transaksi untuk proteksi komplain pembeli">
-                {holdingCount > 0 ? `⏳ ${holdingCount} pesanan masa kliring` : 'Kliring 3 hari aman'}
+                {holdingCount > 0 ? `⏳ ${holdingCount} pesanan kliring` : 'Kliring 3 hari aman'}
               </p>
             </div>
 
@@ -580,7 +714,7 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
               </p>
               <p className="text-base sm:text-lg font-bold text-stone-900">{formatCurrency(availablePayout)}</p>
               <p className="text-[10px] text-stone-500 mt-1">
-                {isWithdrawalEligible ? `✅ Siap dicairkan (${pendingPayoutRatio}%)` : `Min. ${formatCurrency(minWithdrawalLimit)}`}
+                {isWithdrawalEligible ? `✅ Siap ditarik (${pendingPayoutRatio}%)` : `Min. ${formatCurrency(minWithdrawalLimit)}`}
               </p>
             </div>
 
@@ -596,6 +730,21 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
               <p className="text-base sm:text-lg font-bold text-stone-900">{formatCurrency(processingPayout)}</p>
               <p className="text-[10px] text-sky-600 mt-1">
                 {summary?.processing_count || 0} pengajuan antre
+              </p>
+            </div>
+
+            {/* Sudah Ditransfer */}
+            <div className={`p-3.5 rounded-2xl border flex flex-col justify-between ${
+              paidOut > 0 
+                ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950' 
+                : 'bg-stone-50/70 border-stone-200/80'
+            }`}>
+              <p className="text-[10px] sm:text-xs font-bold uppercase tracking-wider mb-1 flex items-center gap-1 text-emerald-800">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" /> Sudah Ditransfer
+              </p>
+              <p className="text-base sm:text-lg font-bold text-stone-900">{formatCurrency(paidOut)}</p>
+              <p className="text-[10px] text-stone-500 mt-1">
+                {transferredCount > 0 ? `${transferredCount} pencairan sukses` : 'Belum pernah ditarik'}
               </p>
             </div>
 
@@ -627,7 +776,9 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
                 {feePolicy?.creator_share_percent || `${actualNetPercent}%`}
               </p>
               <p className="text-[10.5px] text-stone-500 mt-0.5">
-                Biaya platform {feePolicy?.fee_percent || `${actualFeePercent}%`} per transaksi
+                {feePolicy?.override 
+                  ? `⭐ Promo Spesial: ${feePolicy.override.label}` 
+                  : `Biaya platform ${feePolicy?.fee_percent || `${actualFeePercent}%`} per transaksi`}
               </p>
             </div>
 
@@ -647,7 +798,9 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
                 Min. {formatCurrency(minWithdrawalLimit)}
               </p>
               <p className="text-[10.5px] text-stone-500 mt-0.5">
-                Masa kliring 3x24 jam bebas sengketa
+                {feePolicy?.override?.waive_disbursement_fee 
+                  ? '🎁 Bebas biaya transfer antar bank (Promo Aktif)' 
+                  : 'Masa kliring 3x24 jam bebas sengketa'}
               </p>
             </div>
           </div>
@@ -678,6 +831,7 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
             title={`Tren Penjualan Produk (${getPeriodLabel(selectedPeriod)})`}
             data={productData.trend} 
             loading={loadingAnalytics} 
+            periodLabel={getPeriodLabel(selectedPeriod)}
           />
         </div>
         <div className="lg:col-span-1">
@@ -722,13 +876,18 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
               <Package className="w-4 h-4" />
             </div>
             <span>5 Produk Digital Terlaris Saya</span>
+            <span className="hidden sm:inline-flex text-[10px] font-bold text-stone-500 bg-stone-100 px-2 py-0.5 rounded-full border border-stone-200/60">
+              Akumulasi Semua Waktu
+            </span>
           </h3>
           <button
+            type="button"
             onClick={onNavigateToProducts}
-            className="text-xs font-bold text-brand-teal hover:underline flex items-center gap-1 cursor-pointer"
+            className="text-xs font-bold text-brand-teal hover:underline flex items-center gap-1 cursor-pointer transition-colors"
+            title="Buka seluruh daftar katalog produk"
           >
             <span>Semua Produk</span>
-            <ArrowUpRight className="w-3.5 h-3.5" />
+            <ChevronRight className="w-3.5 h-3.5" />
           </button>
         </div>
 
@@ -885,7 +1044,7 @@ export const DashboardMitra: React.FC<DashboardMitraProps> = ({
         onClose={() => setShowWithdrawModal(false)}
         pendingPayout={pendingPayout}
         holdingPayout={holdingPayout}
-        initialBankDetails={profile.bankDetails || ''}
+        initialBankDetails={profileBankDetails}
         minWithdrawalAmount={minWithdrawalLimit}
         bankDisbursementFee={feePolicy?.bank_disbursement_fee ?? 2500}
         onSuccess={() => {

@@ -20,6 +20,8 @@ node_modules/
 .env.production
 .dev.vars
 Key index/
+*.pem
+tools/wa-gateway/auth_session/
 
 # logs
 logs/
@@ -36,6 +38,10 @@ lerna-debug.log*
 # docs & data dumps
 docs/
 *.txt
+migrasi/seed_posts_to_cms_asisten_guru.sql
+migrasi/seed_products_to_cms_products_db.sql
+migrasi/migrate_*_to_*.sql
+UI-Mitra/B/
 
 # config
 wrangler.jsonc

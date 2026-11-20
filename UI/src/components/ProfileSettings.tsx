@@ -6,6 +6,7 @@ import {
   Target,
   FileCheck,
   CheckCircle2,
+  AlertCircle,
   Sparkles,
   Save,
   Globe,
@@ -19,13 +20,14 @@ import {
   Facebook,
   Link2
 } from 'lucide-react';
-import { UserProfile } from '../types';
+import { UserProfile, Category } from '../types';
 import api, { handleApiError } from '../utils/api';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
 
 interface ProfileSettingsProps {
   profile: UserProfile;
+  categories?: Category[];
   onUpdateProfile: (updated: UserProfile) => void;
   totalArticlesWritten: number;
   totalWordsWritten: number;
@@ -33,6 +35,7 @@ interface ProfileSettingsProps {
 
 export const ProfileSettings: React.FC<ProfileSettingsProps> = ({
   profile,
+  categories = [],
   onUpdateProfile,
   totalArticlesWritten,
   totalWordsWritten,
@@ -56,6 +59,55 @@ export const ProfileSettings: React.FC<ProfileSettingsProps> = ({
   const [passwordData, setPasswordData] = useState({ old_password: '', new_password: '' });
   const [isSubmittingProfile, setIsSubmittingProfile] = useState(false);
   const [isSubmittingPassword, setIsSubmittingPassword] = useState(false);
+
+  // Kategori Artikel CMS & Integrasi E-E-A-T
+  const [categoriesList, setCategoriesList] = useState<Category[]>(categories || []);
+  const [isLoadingCategories, setIsLoadingCategories] = useState<boolean>(false);
+  const [isCustomNiche, setIsCustomNiche] = useState<boolean>(false);
+
+  // Sinkronisasi kategori dari props atau fetch dari backend jika belum tersedia
+  useEffect(() => {
+    if (categories && categories.length > 0) {
+      setCategoriesList(categories);
+    } else {
+      let isMounted = true;
+      setIsLoadingCategories(true);
+      api.get('/categories?type=article&limit=100')
+        .then((res) => {
+          if (isMounted && res.data?.data) {
+            setCategoriesList(res.data.data);
+          }
+        })
+        .catch((err) => {
+          console.error('Gagal memuat kategori artikel di ProfileSettings', err);
+        })
+        .finally(() => {
+          if (isMounted) setIsLoadingCategories(false);
+        });
+      return () => { isMounted = false; };
+    }
+  }, [categories]);
+
+  // Filter khusus kategori artikel (non-produk)
+  const articleCategories = categoriesList.filter((c) => !c.type || c.type === 'article');
+  const parentCategories = articleCategories.filter((c) => !c.parentId);
+
+  // Deteksi kecocokan niche saat ini dengan salah satu kategori resmi di CMS
+  const matchedCategory = articleCategories.find(
+    (c) => c.name.toLowerCase().trim() === (formData.primaryNiche || '').toLowerCase().trim()
+  );
+
+  // Jika profile memiliki niche tapi tidak ada di daftar kategori resmi, aktifkan input kustom
+  useEffect(() => {
+    if (formData.primaryNiche && articleCategories.length > 0) {
+      const match = articleCategories.some(
+        (c) => c.name.toLowerCase().trim() === formData.primaryNiche.toLowerCase().trim()
+      );
+      if (!match) {
+        setIsCustomNiche(true);
+      }
+    }
+  }, [formData.primaryNiche, categoriesList]);
 
   // FIX Bug #6: Re-sync formData ketika profile prop berubah (misal setelah token refresh)
   useEffect(() => {
@@ -211,6 +263,12 @@ export const ProfileSettings: React.FC<ProfileSettingsProps> = ({
               <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-teal-50 text-teal-700 border border-teal-100">
                 {isAdmin ? 'System Administrator' : (isSeller ? 'Verified Seller' : 'SEO Verified Worker')}
               </span>
+              {formData.primaryNiche && (
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-100 flex items-center gap-1" title="Kategori / Niche Utama E-E-A-T Penulis">
+                  <BookOpen className="w-3 h-3 text-indigo-500" />
+                  <span>{formData.primaryNiche}</span>
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-500 font-medium mt-0.5">{formData.role}</p>
             <p className="text-xs text-teal-600 font-medium mt-1 flex items-center justify-center sm:justify-start space-x-1">
@@ -338,15 +396,172 @@ export const ProfileSettings: React.FC<ProfileSettingsProps> = ({
               />
             </div>
 
-            <div className="sm:col-span-2 space-y-1.5">
-              <label className="font-semibold text-slate-700">Niche Utama (Topik Keahlian)</label>
-              <input
-                type="text"
-                placeholder="Contoh: Teknologi & SaaS"
-                value={formData.primaryNiche || ''}
-                onChange={(e) => handleChange('primaryNiche', e.target.value)}
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-200/80 rounded-xl focus:outline-hidden focus:ring-1 focus:ring-teal-500 focus:bg-white text-slate-800 font-medium"
-              />
+            {/* EEAT Niche & Kategori Utama Terintegrasi */}
+            <div className="sm:col-span-2 space-y-3 pt-4 border-t border-slate-100">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <label className="font-semibold text-slate-700 flex items-center gap-1.5 text-xs">
+                    <BookOpen className="w-4 h-4 text-teal-600" />
+                    <span>Niche & Kategori Utama Keahlian (E-E-A-T)</span>
+                    <span className="text-teal-600 font-bold">*</span>
+                  </label>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Topik keahlian ini disinkronkan ke Schema.org Author (<code className="text-teal-700 bg-teal-50 px-1 py-0.5 rounded font-mono">knowsAbout</code>), author box artikel, dan profil publik Hub untuk mengoptimalkan kredibilitas Google E-E-A-T.
+                  </p>
+                </div>
+
+                {/* E-E-A-T Status Badge */}
+                <div className="shrink-0">
+                  {matchedCategory ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 shadow-2xs">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Terhubung Kategori: <strong>{matchedCategory.name}</strong></span>
+                    </span>
+                  ) : formData.primaryNiche ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200 shadow-2xs">
+                      <Sparkles className="w-3.5 h-3.5 text-blue-600" />
+                      <span>Niche Spesifik: <strong>{formData.primaryNiche}</strong></span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200 shadow-2xs">
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
+                      <span>Belum Ditentukan</span>
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Selector & Input Mode */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label className="text-[11px] font-semibold text-slate-600">
+                      Pilih dari Kategori Artikel Resmi
+                    </label>
+                    {isLoadingCategories && (
+                      <span className="text-[10px] text-teal-600 flex items-center gap-1">
+                        <Loader2 className="w-2.5 h-2.5 animate-spin" /> Memuat...
+                      </span>
+                    )}
+                  </div>
+                  <select
+                    value={matchedCategory ? matchedCategory.name : (isCustomNiche ? '__custom__' : (formData.primaryNiche || ''))}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === '__custom__') {
+                        setIsCustomNiche(true);
+                      } else if (val) {
+                        setIsCustomNiche(false);
+                        handleChange('primaryNiche', val);
+                      } else {
+                        setIsCustomNiche(false);
+                        handleChange('primaryNiche', '');
+                      }
+                    }}
+                    disabled={isLoadingCategories && articleCategories.length === 0}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200/80 rounded-xl focus:outline-hidden focus:ring-1 focus:ring-teal-500 focus:bg-white text-slate-800 text-xs font-medium cursor-pointer"
+                  >
+                    <option value="">-- Pilih Kategori Artikel Utama --</option>
+                    {parentCategories.map((parentCat) => {
+                      const subCats = articleCategories.filter((c) => c.parentId === parentCat.id);
+                      if (subCats.length > 0) {
+                        return (
+                          <optgroup key={parentCat.id} label={parentCat.name}>
+                            <option value={parentCat.name}>{parentCat.name} (Kategori Induk)</option>
+                            {subCats.map((subCat) => (
+                              <option key={subCat.id} value={subCat.name}>
+                                ↳ {subCat.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        );
+                      }
+                      return (
+                        <option key={parentCat.id} value={parentCat.name}>
+                          {parentCat.name}
+                        </option>
+                      );
+                    })}
+                    <option value="__custom__">✍️ Niche / Bidang Spesifik Lainnya...</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label className="text-[11px] font-semibold text-slate-600">
+                      {isCustomNiche ? 'Tuliskan Niche Spesifik Anda' : 'Nilai Niche E-E-A-T Terdaftar'}
+                    </label>
+                    {!isCustomNiche ? (
+                      <button
+                        type="button"
+                        onClick={() => setIsCustomNiche(true)}
+                        className="text-[10px] text-teal-600 hover:text-teal-700 font-semibold hover:underline cursor-pointer"
+                      >
+                        Ganti ke Niche Kustom
+                      </button>
+                    ) : articleCategories.length > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsCustomNiche(false);
+                          if (matchedCategory) {
+                            handleChange('primaryNiche', matchedCategory.name);
+                          } else if (articleCategories.length > 0) {
+                            handleChange('primaryNiche', articleCategories[0].name);
+                          }
+                        }}
+                        className="text-[10px] text-slate-500 hover:text-slate-700 font-semibold hover:underline cursor-pointer"
+                      >
+                        Kembali ke Kategori Resmi
+                      </button>
+                    ) : null}
+                  </div>
+
+                  <input
+                    type="text"
+                    value={formData.primaryNiche || ''}
+                    onChange={(e) => handleChange('primaryNiche', e.target.value)}
+                    placeholder="Contoh: Kurikulum Merdeka & Modul Ajar, Tips Mengajar Matematika"
+                    className={`w-full px-3 py-2 border rounded-xl text-xs font-medium transition ${
+                      isCustomNiche
+                        ? 'bg-white border-teal-400 focus:outline-hidden focus:ring-1 focus:ring-teal-500 text-slate-800'
+                        : 'bg-slate-100 border-slate-200/80 text-slate-700'
+                    }`}
+                  />
+                </div>
+              </div>
+
+              {/* Quick Chips Rekomendasi Kategori Artikel */}
+              {articleCategories.length > 0 && (
+                <div className="space-y-1.5 pt-1">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+                    Pilihan Cepat Kategori Artikel:
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {articleCategories.slice(0, 10).map((cat) => {
+                      const isSelected = (formData.primaryNiche || '').toLowerCase() === cat.name.toLowerCase();
+                      return (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => {
+                            setIsCustomNiche(false);
+                            handleChange('primaryNiche', cat.name);
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer flex items-center gap-1 ${
+                            isSelected
+                              ? 'bg-teal-600 text-white border-teal-600 shadow-2xs font-semibold'
+                              : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-teal-50 hover:text-teal-700 hover:border-teal-200'
+                          }`}
+                        >
+                          {isSelected && <CheckCircle2 className="w-3 h-3 text-white" />}
+                          <span>{cat.name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

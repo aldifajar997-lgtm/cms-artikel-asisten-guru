@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -23,16 +23,18 @@ import {
   ArrowRight,
   XCircle,
   Download,
-  Check
+  Check,
+  RotateCcw,
+  X,
+  Trash2
 } from 'lucide-react';
-import SunEditor from 'suneditor-react';
-import 'suneditor/dist/css/suneditor.min.css';
+import SunEditor from './editor/SunEditorWrapper';
 import api, { handleApiError } from '../utils/api';
 import { Product, ProductStatus, Category, FeePolicy } from '../types';
 import { generateSlug } from '../utils/seoAnalyzer';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
-import { formatCurrency } from '../utils/dateFormatter';
+import { formatCurrency, formatDateTime } from '../utils/dateFormatter';
 import { 
   calculateDiscountPercentage, 
   calculateProductEarningsWithPolicy,
@@ -48,26 +50,55 @@ interface ProductEditorProps {
   onSave: (savedProduct: Product) => Promise<string | void>;
   onBack: () => void;
   setHasUnsavedChanges?: (hasChanges: boolean) => void;
+  onSubmitReviewSuccess?: (productId: string) => void;
+  onCancelReviewSuccess?: (productId: string) => void;
+  onArchiveProduct?: (productId: string) => Promise<void>;
 }
 
 const EDITOR_OPTIONS = {
   height: 'auto',
   minHeight: '220px',
   placeholder: 'Tuliskan deskripsi lengkap, keunggulan, serta panduan produk digital Anda...',
-  linkProtocol: 'https://',
   buttonList: [
     ['undo', 'redo'],
-    ['font', 'fontSize', 'formatBlock'],
+    ['font', 'fontSize', 'blockStyle'],
     ['bold', 'underline', 'italic'],
-    ['fontColor', 'hiliteColor'],
+    ['fontColor', 'backgroundColor'],
     ['align', 'list'],
-    ['link', 'image'],
-    ['fullScreen', 'codeView']
-  ]
+    ['fullScreen']
+  ],
+  image: {
+    createFileInput: false,
+    createUrlInput: false,
+  },
+  video: {
+    createFileInput: false,
+    createUrlInput: false,
+  },
 };
 
 const stripHtml = (val?: string | null): string => {
   return val ? val.replace(/<[^>]*>?/gm, '').trim() : '';
+};
+
+export const extractMediaKey = (resultItem: any): string | null => {
+  if (!resultItem) return null;
+  if (typeof resultItem === 'string') {
+    const trimmed = resultItem.trim();
+    if (!trimmed) return null;
+    const match = trimmed.match(/(?:https?:\/\/[^\/]+)?(?:\/api)?\/media\/([a-zA-Z0-9.\-_\/]+)/i);
+    if (match) return match[1].replace(/^\/+/, '');
+    return trimmed.replace(/^https?:\/\/[^\/]+\/?/, '').replace(/^\/+/, '');
+  }
+  if (resultItem.key && typeof resultItem.key === 'string') return resultItem.key;
+  if (resultItem.r2_key && typeof resultItem.r2_key === 'string') return resultItem.r2_key;
+  const url = resultItem.url || '';
+  if (typeof url === 'string') {
+    const match = url.match(/(?:https?:\/\/[^\/]+)?(?:\/api)?\/media\/([a-zA-Z0-9.\-_\/]+)/i);
+    if (match) return match[1].replace(/^\/+/, '');
+    return url.replace(/^https?:\/\/[^\/]+\/?/, '').replace(/^\/+/, '');
+  }
+  return null;
 };
 
 export const ProductEditor: React.FC<ProductEditorProps> = ({
@@ -76,6 +107,9 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({
   onSave,
   onBack,
   setHasUnsavedChanges,
+  onSubmitReviewSuccess,
+  onCancelReviewSuccess,
+  onArchiveProduct,
 }) => {
   const { success, warning, error: showError } = useToast();
   const { show: showConfirm } = useConfirm();
@@ -94,8 +128,9 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({
   const [detailImage3Key, setDetailImage3Key] = useState<string | null>(product.detail_image_3_key || null);
   const [fileR2Key, setFileR2Key] = useState<string | null>(product.file_r2_key || null);
   const [categoryId, setCategoryId] = useState<string>(product.category_id || '');
-  const [metaTitle, setMetaTitle] = useState(product.meta_title || '');
-  const [metaDescription, setMetaDescription] = useState(product.meta_description || '');
+  const [metaTitle, setMetaTitle] = useState((product.meta_title || '').slice(0, 60));
+  const [metaDescription, setMetaDescription] = useState((product.meta_description || '').slice(0, 160));
+  const [sessionMediaKeys, setSessionMediaKeys] = useState<string[]>(product.session_media_keys || []);
 
   const [isSaving, setIsSaving] = useState(false);
   const [isPreviewing, setIsPreviewing] = useState(false);
@@ -178,13 +213,21 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({
     setHasUnsavedChanges?.(isChanged);
   }, [title, slug, description, price, originalPrice, coverImageKey, detailImage1Key, detailImage2Key, detailImage3Key, fileR2Key, status, categoryId, metaTitle, metaDescription]);
 
+  const isLocked = product.status === 'pending_review';
+
   const handleTitleChange = (val: string) => {
+    if (isLocked) return;
     setTitle(val);
     setSlug(generateSlug(val));
   };
 
   // Upload Cover Image ke Cloudflare R2
   const handleCoverUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (isLocked) {
+      showError('Produk sedang dalam antrean kurasi dan berkas tidak dapat diubah.');
+      if (coverInputRef.current) coverInputRef.current.value = '';
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -206,10 +249,10 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({
       formData.append('type', 'featured');
 
       const res = await api.post('/media', formData);
-      const url = res.data?.result?.[0]?.url;
-      const key = url ? url.replace(/^\/api\/media\//, '') : null;
+      const key = extractMediaKey(res.data?.result?.[0]);
       if (key) {
         setCoverImageKey(key);
+        setSessionMediaKeys(prev => Array.from(new Set([...prev, key])));
         success('Foto cover produk berhasil diunggah.');
       }
     } catch (err) {
@@ -223,6 +266,11 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({
 
   // Upload Gambar Detail (1, 2, 3)
   const handleDetailUpload = async (index: 1 | 2 | 3, e: React.ChangeEvent<HTMLInputElement>) => {
+    if (isLocked) {
+      showError('Produk sedang dalam antrean kurasi dan foto detail tidak dapat diubah.');
+      if (detailInputRefs[index - 1].current) detailInputRefs[index - 1].current!.value = '';
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -240,12 +288,12 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({
       formData.append('type', 'content');
 
       const res = await api.post('/media', formData);
-      const url = res.data?.result?.[0]?.url;
-      const key = url ? url.replace(/^\/api\/media\//, '') : null;
+      const key = extractMediaKey(res.data?.result?.[0]);
       if (key) {
         if (index === 1) setDetailImage1Key(key);
         if (index === 2) setDetailImage2Key(key);
         if (index === 3) setDetailImage3Key(key);
+        setSessionMediaKeys(prev => Array.from(new Set([...prev, key])));
         success(`Foto detail #${index} berhasil diunggah.`);
       }
     } catch (err) {
@@ -257,8 +305,29 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({
     }
   };
 
+  // Hapus / Kosongkan Gambar Detail (1, 2, 3)
+  const handleRemoveDetail = (index: 1 | 2 | 3, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (isLocked) {
+      showError('Produk sedang dalam antrean kurasi dan foto detail tidak dapat diubah.');
+      return;
+    }
+    if (index === 1) setDetailImage1Key(null);
+    if (index === 2) setDetailImage2Key(null);
+    if (index === 3) setDetailImage3Key(null);
+    if (detailInputRefs[index - 1].current) {
+      detailInputRefs[index - 1].current!.value = '';
+    }
+    success(`Foto detail #${index} berhasil dihapus.`);
+  };
+
   // Upload File Digital Produk (Wajib Format Arsip ZIP - max 50MB)
   const handleDigitalFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (isLocked) {
+      showError('Produk sedang dalam antrean kurasi dan berkas materi tidak dapat diubah.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -281,6 +350,7 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({
       const res = await api.post('/products/upload-file', formData);
       if (res.data?.r2_key) {
         setFileR2Key(res.data.r2_key);
+        setSessionMediaKeys(prev => Array.from(new Set([...prev, res.data.r2_key])));
         success('File aset digital berhasil diunggah dan disimpan dengan aman.');
       }
     } catch (err) {
@@ -357,6 +427,11 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
+    if (isLocked) {
+      showError('Produk sedang dalam antrean kurasi dan terkunci dari perubahan.');
+      return;
+    }
+
     const cleanTitle = stripHtml(title);
     if (!cleanTitle) {
       showError('Judul produk wajib diisi.');
@@ -411,18 +486,20 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
         price: parsedPrice,
         original_price: parsedOriginalPrice,
         status,
-        cover_image_key: coverImageKey,
+        cover_image_key: extractMediaKey(coverImageKey),
         cover_image_alt: stripHtml(coverImageAlt),
-        detail_image_1_key: detailImage1Key,
-        detail_image_2_key: detailImage2Key,
-        detail_image_3_key: detailImage3Key,
+        detail_image_1_key: extractMediaKey(detailImage1Key),
+        detail_image_2_key: extractMediaKey(detailImage2Key),
+        detail_image_3_key: extractMediaKey(detailImage3Key),
         file_r2_key: fileR2Key,
         category_id: categoryId || null,
         meta_title: stripHtml(metaTitle),
         meta_description: stripHtml(metaDescription),
+        session_media_keys: sessionMediaKeys.map(k => extractMediaKey(k) || k),
       };
 
       await onSave(updatedProduct);
+      setSessionMediaKeys([]);
       success('Draf produk digital berhasil disimpan!');
       setHasUnsavedChanges?.(false);
     } catch (err) {
@@ -436,7 +513,7 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
   const parsedPrice = parseInt(price.replace(/[^0-9]/g, ''), 10) || 0;
   const parsedOriginalPrice = originalPrice ? (parseInt(originalPrice.replace(/[^0-9]/g, ''), 10) || 0) : undefined;
   const discountPercentage = calculateDiscountPercentage(parsedOriginalPrice || 0, parsedPrice);
-  const activeFeeBps = policy?.fee_bps ?? (policy?.fee_percent ? Math.round(parseFloat(policy.fee_percent) * 100) : 1500);
+  const activeFeeBps = policy?.override?.fee_bps ?? policy?.fee_bps ?? (policy?.fee_percent ? Math.round(parseFloat(policy.fee_percent) * 100) : 1500);
   const detailedEarnings = calculateProductEarningsWithPolicy(parsedPrice, policy, 'qris');
   const minProductPrice = policy?.min_product_price ?? 10000;
 
@@ -492,25 +569,51 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
         price: parsedPrice,
         original_price: parsedOriginalPrice,
         status: targetStatus,
-        cover_image_key: coverImageKey,
+        cover_image_key: extractMediaKey(coverImageKey),
         cover_image_alt: stripHtml(coverImageAlt),
-        detail_image_1_key: detailImage1Key,
-        detail_image_2_key: detailImage2Key,
-        detail_image_3_key: detailImage3Key,
+        detail_image_1_key: extractMediaKey(detailImage1Key),
+        detail_image_2_key: extractMediaKey(detailImage2Key),
+        detail_image_3_key: extractMediaKey(detailImage3Key),
         file_r2_key: fileR2Key,
         category_id: categoryId || null,
         meta_title: stripHtml(metaTitle),
         meta_description: stripHtml(metaDescription),
+        session_media_keys: sessionMediaKeys.map(k => extractMediaKey(k) || k),
       };
 
       const savedId = await onSave(updatedProduct);
+      setSessionMediaKeys([]);
       const targetId = savedId || product.id;
       await api.post(`/products/${targetId}/submit-review`);
       success('Produk berhasil diajukan! Super Admin akan meninjau produk Anda.');
       setHasUnsavedChanges?.(false);
+      onSubmitReviewSuccess?.(targetId);
       onBack();
     } catch (err) {
       console.error('Submit review error', err);
+      showError(handleApiError(err));
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // Batalkan pengajuan kurasi (kembali ke draf)
+  const handleCancelReview = async () => {
+    const confirmed = await showConfirm(
+      'Batalkan Pengajuan Kurasi',
+      'Status produk akan kembali menjadi Draf dan kunci pengeditan dibuka. Lanjutkan?',
+      'Batalkan Pengajuan',
+      'Tetap Kurasi',
+      true
+    );
+    if (!confirmed) return;
+    setIsSaving(true);
+    try {
+      await api.post(`/products/${product.id}/cancel-review`);
+      success('Pengajuan kurasi dibatalkan. Produk kembali menjadi draf.');
+      onCancelReviewSuccess?.(product.id);
+      setStatus('draft');
+    } catch (err) {
       showError(handleApiError(err));
     } finally {
       setIsSaving(false);
@@ -536,8 +639,8 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
           <button
             type="button"
             onClick={handleSubmit}
-            disabled={isSaving}
-            className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4.5 py-2.5 bg-stone-100 hover:bg-stone-200 text-stone-800 rounded-xl text-xs sm:text-sm font-bold border border-stone-200 transition cursor-pointer disabled:opacity-50"
+            disabled={isSaving || isLocked}
+            className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4.5 py-2.5 bg-stone-100 hover:bg-stone-200 text-stone-800 rounded-xl text-xs sm:text-sm font-bold border border-stone-200 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {isSaving ? (
               <Loader2 className="w-4 h-4 animate-spin text-stone-600" />
@@ -551,15 +654,15 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
           <button
             type="button"
             onClick={handleSubmitReview}
-            disabled={isSaving || product.status === 'pending_review'}
-            className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-brand-teal hover:bg-brand-teal-light active:bg-brand-teal-dark text-white rounded-xl text-xs sm:text-sm font-bold shadow-md shadow-brand-teal/20 transition cursor-pointer disabled:opacity-50"
+            disabled={isSaving || isLocked}
+            className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-brand-teal hover:bg-brand-teal-light active:bg-brand-teal-dark text-white rounded-xl text-xs sm:text-sm font-bold shadow-md shadow-brand-teal/20 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {isSaving ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
                 <span>Memproses...</span>
               </>
-            ) : product.status === 'pending_review' ? (
+            ) : isLocked ? (
               <>
                 <CheckCircle2 className="w-4 h-4" />
                 <span>Sedang Ditinjau Admin</span>
@@ -577,6 +680,18 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
               </>
             )}
           </button>
+
+          {isLocked && (
+            <button
+              type="button"
+              onClick={handleCancelReview}
+              disabled={isSaving}
+              className="flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-xs sm:text-sm font-bold border border-indigo-200 transition cursor-pointer disabled:opacity-50"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>Batalkan Pengajuan</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -614,15 +729,15 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
         </div>
       )}
 
-      {/* Banner Menunggu Kurasi */}
-      {product.status === 'pending_review' && (
-        <div className="mb-6 p-4.5 rounded-2xl bg-indigo-50 border border-indigo-200 text-indigo-900 flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-indigo-100 flex items-center justify-center text-indigo-700 shrink-0">
-            <GraduationCap className="w-5 h-5" />
+      {/* Banner Menunggu Kurasi & Terkunci */}
+      {isLocked && (
+        <div className="mb-6 p-4.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-950 flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-amber-100 flex items-center justify-center text-amber-700 shrink-0">
+            <Lock className="w-5 h-5" />
           </div>
           <div className="text-xs leading-relaxed">
-            <p className="font-bold">Produk ini sedang dalam antrean kurasi Super Admin.</p>
-            <p className="text-indigo-700/80">Produk akan otomatis tayang di etalase publik Asisten Guru segera setelah disetujui.</p>
+            <p className="font-bold">Produk Sedang Dalam Antrean Kurasi & Terkunci dari Perubahan</p>
+            <p className="text-amber-800/90">Seluruh rincian dan berkas materi dikunci sementara agar proses peninjauan kurator Super Admin berjalan konsisten. Pengeditan akan dibuka kembali jika kurator meminta revisi.</p>
           </div>
         </div>
       )}
@@ -687,11 +802,17 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
                 Deskripsi Lengkap & Panduan Produk
               </label>
               <div className="rounded-2xl overflow-hidden border border-stone-200">
-                <SunEditor
-                  setContents={description}
-                  onChange={(content) => setDescription(content)}
-                  setOptions={EDITOR_OPTIONS}
-                />
+                {useMemo(() => (
+                  <SunEditor
+                    defaultValue={product.description || ''}
+                    onChange={(content) => setDescription(content)}
+                    setOptions={EDITOR_OPTIONS}
+                    onImageUploadBefore={() => {
+                      showError('Unggah media di dalam deskripsi produk dinonaktifkan. Silakan gunakan kartu Cover Gambar dan Detail Gambar.');
+                      return false;
+                    }}
+                  />
+                ), [showError, product.id])}
               </div>
             </div>
           </div>
@@ -798,25 +919,35 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
               <Search className="w-4 h-4 text-brand-teal" /> Pengaturan SEO & Pencarian Google
             </h2>
             <div>
-              <label className="block text-xs font-bold text-stone-800 mb-1">Meta Title (Opsional)</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-bold text-stone-800">Meta Title (Opsional)</label>
+                <span className={`text-[10px] font-bold ${metaTitle.length > 60 ? 'text-rose-500' : metaTitle.length > 40 ? 'text-teal-600' : 'text-stone-400'}`}>
+                  {metaTitle.length}/60
+                </span>
+              </div>
               <input
                 type="text"
-                maxLength={100}
+                maxLength={60}
                 value={metaTitle}
-                onChange={(e) => setMetaTitle(e.target.value)}
+                onChange={(e) => setMetaTitle(e.target.value.slice(0, 60))}
                 placeholder="Judul untuk preview Google SERP"
                 className="w-full px-3.5 py-2 text-xs border border-stone-200 rounded-xl bg-stone-50/50 focus:bg-white"
               />
             </div>
             <div>
-              <label className="block text-xs font-bold text-stone-800 mb-1">Meta Description (Opsional)</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-bold text-stone-800">Meta Description (Opsional)</label>
+                <span className={`text-[10px] font-bold ${metaDescription.length > 160 ? 'text-rose-500' : metaDescription.length >= 120 ? 'text-teal-600' : 'text-stone-400'}`}>
+                  {metaDescription.length}/160
+                </span>
+              </div>
               <textarea
-                maxLength={300}
+                maxLength={160}
                 value={metaDescription}
-                onChange={(e) => setMetaDescription(e.target.value)}
+                onChange={(e) => setMetaDescription(e.target.value.slice(0, 160))}
                 placeholder="Deskripsi singkat yang memikat di hasil pencarian..."
                 rows={2}
-                className="w-full px-3.5 py-2 text-xs border border-stone-200 rounded-xl bg-stone-50/50 focus:bg-white resize-none"
+                className={`w-full px-3.5 py-2 text-xs border ${metaDescription.length > 160 ? 'border-rose-300 focus:ring-rose-500' : 'border-stone-200 focus:ring-teal-500'} rounded-xl bg-stone-50/50 focus:bg-white resize-none outline-none`}
               ></textarea>
             </div>
           </div>
@@ -838,12 +969,19 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
               <select
                 value={status}
                 onChange={(e) => setStatus(e.target.value as ProductStatus)}
-                className="w-full px-3.5 py-2.5 text-xs font-semibold border border-stone-200 rounded-xl bg-stone-50/50 focus:bg-white"
+                disabled={isLocked || product.status === 'needs_revision' || product.status === 'rejected'}
+                className="w-full px-3.5 py-2.5 text-xs font-semibold border border-stone-200 rounded-xl bg-stone-50/50 focus:bg-white disabled:opacity-70 disabled:cursor-not-allowed"
               >
+                {product.status === 'pending_review' && <option value="pending_review">Diajukan Kurasi (Menunggu peninjauan)</option>}
+                {product.status === 'needs_revision' && <option value="needs_revision">Perlu Revisi (Sesuai catatan kurator)</option>}
+                {product.status === 'rejected' && <option value="rejected">Ditolak Kurasi</option>}
                 <option value="draft">Draf (Belum tampil di toko)</option>
-                <option value="published">Terpublikasi (Aktif di toko)</option>
+                {product.status === 'published' && <option value="published">Terbit (Aktif di toko)</option>}
                 <option value="archived">Diarsipkan (Hanya pembeli lama)</option>
               </select>
+              <p className="text-[10px] text-stone-400 mt-1">
+                Untuk menerbitkan produk, gunakan tombol <strong>Ajukan Kurasi</strong>; terbit otomatis setelah disetujui kurator.
+              </p>
             </div>
 
             {/* Harga Jual & Kalkulator Bersih */}
@@ -905,6 +1043,17 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
                       <span>Komisi Platform ({detailedEarnings.adminFeePercent}%):</span>
                       <strong className="text-stone-900">-{formatCurrency(detailedEarnings.adminFee)}</strong>
                     </div>
+
+                    {policy?.override && (
+                      <div className="flex items-center justify-between text-[10px] bg-amber-50 p-1.5 rounded-lg border border-amber-200">
+                        <span className="font-bold text-amber-900">
+                          ⭐ Promo Aktif: {policy.override.label}
+                        </span>
+                        <span className="text-emerald-800 font-extrabold">
+                          Hak Bersih {policy.creator_share_percent}
+                        </span>
+                      </div>
+                    )}
 
                     {detailedEarnings.midtransPayer === 'seller' ? (
                       <div className="space-y-0.5 pt-0.5">
@@ -1081,11 +1230,15 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
           <div className="bg-white p-6 rounded-3xl border border-stone-200/80 card-shadow space-y-4">
             <h2 className="text-sm font-bold text-stone-900 uppercase tracking-wider flex items-center justify-between">
               <span>Foto Cover Utama</span>
-              {coverImageKey && (
+              {coverImageKey && !isLocked && (
                 <button
                   type="button"
-                  onClick={() => setCoverImageKey(null)}
-                  className="text-[11px] text-rose-500 hover:underline"
+                  onClick={() => {
+                    setCoverImageKey(null);
+                    if (coverInputRef.current) coverInputRef.current.value = '';
+                    success('Foto cover utama berhasil dihapus.');
+                  }}
+                  className="text-[11px] text-rose-500 hover:underline cursor-pointer"
                 >
                   Hapus
                 </button>
@@ -1127,17 +1280,36 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
 
           {/* Card Foto Detail Tambahan (Gallery) */}
           <div className="bg-white p-6 rounded-3xl border border-stone-200/80 card-shadow space-y-3">
-            <h2 className="text-xs font-bold text-stone-900 uppercase tracking-wider">
-              Foto Preview Tambahan (Galeri)
-            </h2>
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-bold text-stone-900 uppercase tracking-wider">
+                Foto Preview Tambahan (Galeri)
+              </h2>
+              {(detailImage1Key || detailImage2Key || detailImage3Key) && !isLocked && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDetailImage1Key(null);
+                    setDetailImage2Key(null);
+                    setDetailImage3Key(null);
+                    detailInputRefs.forEach(ref => {
+                      if (ref.current) ref.current.value = '';
+                    });
+                    success('Seluruh foto detail berhasil dikosongkan.');
+                  }}
+                  className="text-[11px] text-rose-500 hover:underline cursor-pointer"
+                >
+                  Kosongkan Semua
+                </button>
+              )}
+            </div>
             <div className="grid grid-cols-3 gap-2">
               {[1, 2, 3].map((idx) => {
                 const key = idx === 1 ? detailImage1Key : idx === 2 ? detailImage2Key : detailImage3Key;
                 return (
                   <div
                     key={idx}
-                    onClick={() => detailInputRefs[idx - 1].current?.click()}
-                    className="h-20 rounded-xl border border-dashed border-stone-200 bg-stone-50 flex items-center justify-center cursor-pointer overflow-hidden relative hover:bg-stone-100 transition"
+                    onClick={() => !isLocked && detailInputRefs[idx - 1].current?.click()}
+                    className="h-24 rounded-xl border border-dashed border-stone-200 bg-stone-50 flex items-center justify-center cursor-pointer overflow-hidden relative group hover:bg-stone-100 transition"
                   >
                     <input
                       type="file"
@@ -1147,11 +1319,36 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
                       accept="image/*"
                     />
                     {key ? (
-                      <img
-                        src={getMediaUrl(key)}
-                        alt={`Detail ${idx}`}
-                        className="w-full h-full object-cover"
-                      />
+                      <>
+                        <img
+                          src={getMediaUrl(key)}
+                          alt={`Detail ${idx}`}
+                          className="w-full h-full object-cover"
+                        />
+                        {!isLocked && (
+                          <div className="absolute inset-0 bg-stone-900/40 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                            <button
+                              type="button"
+                              onClick={(e) => handleRemoveDetail(idx as 1 | 2 | 3, e)}
+                              className="px-2 py-1 bg-rose-500 hover:bg-rose-600 text-white text-[10px] font-bold rounded-lg shadow-sm flex items-center gap-1 transition cursor-pointer"
+                              title="Hapus foto detail ini"
+                            >
+                              <X className="w-3 h-3" />
+                              <span>Hapus</span>
+                            </button>
+                          </div>
+                        )}
+                        {!isLocked && (
+                          <button
+                            type="button"
+                            onClick={(e) => handleRemoveDetail(idx as 1 | 2 | 3, e)}
+                            className="absolute top-1 right-1 w-5 h-5 bg-rose-500 hover:bg-rose-600 text-white rounded-full flex items-center justify-center shadow-sm sm:hidden z-10 cursor-pointer"
+                            title="Hapus foto detail"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </>
                     ) : (
                       <span className="text-[10px] font-bold text-stone-400">Foto #{idx}</span>
                     )}

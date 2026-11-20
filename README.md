@@ -101,6 +101,22 @@ Repositori ini dikelola sebagai monorepo berbasis pnpm workspace yang terdiri da
 
 ---
 
+## 🗄️ Arsitektur Multi-Database D1 (7 Domain Bindings)
+
+Untuk menjamin skalabilitas tinggi, isolasi beban kerja (*workload isolation*), dan konkurensi maksimal tanpa *write lock contention*, lapisan database dibagi menjadi **7 binding D1 terpisah** berdasarkan domain bisnis:
+
+| Binding (`c.env.*`) | Nama Database D1 | Domain & Peran Utama | Daftar Tabel |
+| :--- | :--- | :--- | :--- |
+| **`DB`** | `cms-db` | **IAM, Auth, Settings & Legal** | `users`, `roles`, `permissions`, `role_permissions`, `user_roles`, `refresh_tokens`, `password_resets`, `oauth_states`, `settings`, `legal_documents`, `legal_document_revisions` (11 tabel) |
+| **`DB_POSTS`** | `cms_asisten_guru` | **Editorial, Artikel & FTS5** | `posts`, `categories` (`type='article'`), `post_categories`, `tags`, `post_tags`, `revisions`, `posts_fts` (FTS5) |
+| **`DB_PRODUCTS`** | `cms-products-db` | **Katalog Marketplace Produk** | `products`, `product_reviews`, `categories` (`type='product'`), `product_price_history` |
+| **`DB_MEDIA`** | `cms-media-db` | **Katalog Metadata Media R2** | `media` |
+| **`DB_TRANSACTIONS`** | `cms-transactions-db` | **Ledger Keuangan, Komisi & Dispute** | `sale_transactions`, `withdrawal_requests`, `order_complaints`, `admin_fee_config`, `seller_fee_overrides` |
+| **`DB_ANALYTICS`** | `cms-analytics-db` | **Analitik & Interaksi Pembaca** | `analytics_events`, `analytics_daily_summary`, `article_reactions` |
+| **`DB_LOGS`** | `cms-logs-db` | **Audit Trail, Redirect & Rate Limit** | `audit_logs`, `rate_limits`, `slug_history` |
+
+---
+
 ## ✨ Fitur Unggulan Sistem
 
 ### 1. Marketplace Produk Digital & Etalase Seller Mandiri 🛍️

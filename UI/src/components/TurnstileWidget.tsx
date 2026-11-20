@@ -29,6 +29,24 @@ export function TurnstileWidget({ action }: TurnstileWidgetProps) {
             widgetIdRef.current = window.turnstile.render(containerRef.current, {
               sitekey: sitekey,
               action: action,
+              'expired-callback': () => {
+                if (widgetIdRef.current && window.turnstile) {
+                  try {
+                    window.turnstile.reset(widgetIdRef.current);
+                  } catch (e) {
+                    // Ignore reset errors
+                  }
+                }
+              },
+              'error-callback': () => {
+                if (widgetIdRef.current && window.turnstile) {
+                  try {
+                    window.turnstile.reset(widgetIdRef.current);
+                  } catch (e) {
+                    // Ignore reset errors
+                  }
+                }
+              }
             });
           } catch (e) {
             console.error("Failed to render Turnstile:", e);
@@ -61,8 +79,8 @@ export function TurnstileWidget({ action }: TurnstileWidgetProps) {
   }, [action]);
 
   return (
-    <div className="flex justify-center mt-2 w-full overflow-hidden">
-      <div ref={containerRef} />
+    <div className="flex justify-center items-center mt-2 w-full min-h-[65px]">
+      <div ref={containerRef} className="cf-turnstile min-w-[300px] min-h-[65px]" />
     </div>
   );
 }

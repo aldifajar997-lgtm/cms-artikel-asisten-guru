@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle2, AlertCircle, Link2 } from 'lucide-react';
+import { CheckCircle2, AlertCircle, Link2, BookOpen, ChevronRight } from 'lucide-react';
 import { SerpPreview } from './SerpPreview';
 import { MetadataPanel } from './MetadataPanel';
 import { KeywordTrends } from './KeywordTrends';
@@ -58,6 +58,9 @@ interface AnalysisPanelProps {
 
   // Internal Link Assistant
   onInsertLink: (title: string, slug: string, customAnchor?: string) => void;
+
+  // SOP Penulis Modal Opener
+  onOpenSop?: () => void;
 }
 
 export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
@@ -68,7 +71,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
   content, slug, setSlug, currentCategory, featuredImage, featuredImageAlt, generateSlug,
   categories, tags, categoryId, setCategoryId, tagIds, setTagIds, onTagsChange,
   focusKeyword, isTrendLoading, trendStatus, lsiKeywords, secondaryKeywords, setSecondaryKeywords, setHasUnsavedChanges,
-  onInsertLink
+  onInsertLink, onOpenSop
 }) => {
   const { error } = useToast();
 
@@ -139,6 +142,25 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
                 {seoAnalysis.score}
               </div>
             </div>
+
+            {onOpenSop && (
+              <button
+                type="button"
+                onClick={onOpenSop}
+                className="w-full mt-3 p-2.5 bg-gradient-to-r from-teal-50 to-emerald-50 hover:from-teal-100 hover:to-emerald-100 border border-teal-200/80 rounded-xl flex items-center justify-between text-left transition-all cursor-pointer group shadow-2xs"
+              >
+                <div className="flex items-center gap-2">
+                  <div className="w-6 h-6 rounded-lg bg-teal-600 text-white flex items-center justify-center shrink-0">
+                    <BookOpen className="w-3.5 h-3.5" />
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-bold text-teal-900 leading-tight">Panduan SOP Penulis (Klub 85+)</p>
+                    <p className="text-[10px] text-teal-700 leading-tight mt-0.5">Tips cepat tembus Google SERP & sitasi AI</p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-teal-600 group-hover:translate-x-0.5 transition-transform" />
+              </button>
+            )}
           </div>
 
           <div>
@@ -171,7 +193,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
             <h3 className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-4">
               GEO Score & Status
             </h3>
-            <div className="bg-white p-4 rounded-xl border border-slate-100 shadow-xs flex items-center justify-between mb-4">
+            <div className="bg-white p-4 rounded-xl border border-slate-100 shadow-xs flex items-center justify-between mb-3">
               <div>
                 <p className="text-xs font-bold text-slate-800">Skor GEO Live</p>
                 <p className="text-[11px] text-teal-600 font-semibold mt-0.5">{geoScoreBadge.label}</p>
@@ -180,6 +202,25 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
                 {geoAnalysis.score}
               </div>
             </div>
+
+            {onOpenSop && (
+              <button
+                type="button"
+                onClick={onOpenSop}
+                className="w-full mb-4 p-2.5 bg-gradient-to-r from-teal-50 to-emerald-50 hover:from-teal-100 hover:to-emerald-100 border border-teal-200/80 rounded-xl flex items-center justify-between text-left transition-all cursor-pointer group shadow-2xs"
+              >
+                <div className="flex items-center gap-2">
+                  <div className="w-6 h-6 rounded-lg bg-teal-600 text-white flex items-center justify-center shrink-0">
+                    <BookOpen className="w-3.5 h-3.5" />
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-bold text-teal-900 leading-tight">Panduan SOP GEO (Klub 85+)</p>
+                    <p className="text-[10px] text-teal-700 leading-tight mt-0.5">Cara mudah tembus sitasi Google AI & Perplexity</p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-teal-600 group-hover:translate-x-0.5 transition-transform" />
+              </button>
+            )}
             
             {/* Manual Evaluation Checkboxes for GEO */}
             <div className="bg-white p-4 rounded-xl border border-slate-100 shadow-xs space-y-3 mb-6">

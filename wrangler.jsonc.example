@@ -36,6 +36,36 @@
       "binding": "DB",
       "database_name": "cms-db",
       "database_id": "your-d1-database-id-here"
+    },
+    {
+      "binding": "DB_ANALYTICS",
+      "database_name": "cms-analytics-db",
+      "database_id": "your-d1-analytics-database-id-here"
+    },
+    {
+      "binding": "DB_LOGS",
+      "database_name": "cms-logs-db",
+      "database_id": "your-d1-logs-database-id-here"
+    },
+    {
+      "binding": "DB_POSTS",
+      "database_name": "cms_asisten_guru",
+      "database_id": "your-d1-posts-database-id-here"
+    },
+    {
+      "binding": "DB_PRODUCTS",
+      "database_name": "cms-products-db",
+      "database_id": "your-d1-products-database-id-here"
+    },
+    {
+      "binding": "DB_MEDIA",
+      "database_name": "cms-media-db",
+      "database_id": "your-d1-media-database-id-here"
+    },
+    {
+      "binding": "DB_TRANSACTIONS",
+      "database_name": "cms-transactions-db",
+      "database_id": "your-d1-transactions-database-id-here"
     }
   ],
   "vars": {

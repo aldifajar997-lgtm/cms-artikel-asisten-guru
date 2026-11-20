@@ -15,13 +15,13 @@ import {
   Check,
   ShieldCheck
 } from 'lucide-react';
-import SunEditor from 'suneditor-react';
-import 'suneditor/dist/css/suneditor.min.css';
+import SunEditor from './editor/SunEditorWrapper';
 import api from '../utils/api';
 import { Product, ProductStatus, Category } from '../types';
 import { generateSlug } from '../utils/seoAnalyzer';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
+import { getMediaUrl } from '../utils/mediaUrl';
 
 interface ProductEditorProps {
   product: Product;
@@ -37,13 +37,40 @@ const EDITOR_OPTIONS = {
   placeholder: 'Tuliskan deskripsi produk digital Anda di sini...',
   buttonList: [
     ['undo', 'redo'],
-    ['font', 'fontSize', 'formatBlock'],
+    ['font', 'fontSize', 'blockStyle'],
     ['bold', 'underline', 'italic', 'strike'],
-    ['fontColor', 'hiliteColor'],
+    ['fontColor', 'backgroundColor'],
     ['outdent', 'indent', 'align', 'list'],
-    ['link', 'image'],
-    ['showBlocks', 'codeView']
-  ]
+    ['showBlocks']
+  ],
+  image: {
+    createFileInput: false,
+    createUrlInput: false,
+  },
+  video: {
+    createFileInput: false,
+    createUrlInput: false,
+  },
+};
+
+export const extractMediaKey = (resultItem: any): string | null => {
+  if (!resultItem) return null;
+  if (typeof resultItem === 'string') {
+    const trimmed = resultItem.trim();
+    if (!trimmed) return null;
+    const match = trimmed.match(/(?:https?:\/\/[^\/]+)?(?:\/api)?\/media\/([a-zA-Z0-9.\-_\/]+)/i);
+    if (match) return match[1].replace(/^\/+/, '');
+    return trimmed.replace(/^https?:\/\/[^\/]+\/?/, '').replace(/^\/+/, '');
+  }
+  if (resultItem.key && typeof resultItem.key === 'string') return resultItem.key;
+  if (resultItem.r2_key && typeof resultItem.r2_key === 'string') return resultItem.r2_key;
+  const url = resultItem.url || '';
+  if (typeof url === 'string') {
+    const match = url.match(/(?:https?:\/\/[^\/]+)?(?:\/api)?\/media\/([a-zA-Z0-9.\-_\/]+)/i);
+    if (match) return match[1].replace(/^\/+/, '');
+    return url.replace(/^https?:\/\/[^\/]+\/?/, '').replace(/^\/+/, '');
+  }
+  return null;
 };
 
 export const ProductEditor: React.FC<ProductEditorProps> = ({
@@ -74,8 +101,9 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({
   const [detailImage3Alt, setDetailImage3Alt] = useState<string>(product.detail_image_3_alt || '');
   const [fileR2Key, setFileR2Key] = useState<string | null>(product.file_r2_key || null);
   const [categoryId, setCategoryId] = useState<string>(product.category_id || '');
-  const [metaTitle, setMetaTitle] = useState(product.meta_title || '');
-  const [metaDescription, setMetaDescription] = useState(product.meta_description || '');
+  const [metaTitle, setMetaTitle] = useState((product.meta_title || '').slice(0, 60));
+  const [metaDescription, setMetaDescription] = useState((product.meta_description || '').slice(0, 160));
+  const [sessionMediaKeys, setSessionMediaKeys] = useState<string[]>(product.session_media_keys || []);
 
   const [isSaving, setIsSaving] = useState(false);
   const [showNotification, setShowNotification] = useState<string | null>(null);
@@ -144,13 +172,13 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({
     try {
       const formData = new FormData();
       formData.append('file', file);
+      formData.append('type', 'featured');
       
       const response = await api.post('/media', formData);
-
-      if (response.data?.result?.[0]?.url) {
-        const url = response.data.result[0].url;
-        const key = url.replace(/^\/api\/media\//, '');
-        if (key) setCoverImageKey(key);
+      const key = extractMediaKey(response.data?.result?.[0]);
+      if (key) {
+        setCoverImageKey(key);
+        setSessionMediaKeys(prev => Array.from(new Set([...prev, key])));
       }
     } catch (err: any) {
       showError(err.response?.data?.message || 'Gagal mengunggah cover produk.');
@@ -177,15 +205,12 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({
       formData.append('type', 'content');
       
       const response = await api.post('/media', formData);
-
-      if (response.data?.result?.[0]?.url) {
-        const url = response.data.result[0].url;
-        const key = url.replace(/^\/api\/media\//, '');
-        if (key) {
-          if (index === 1) setDetailImage1Key(key);
-          else if (index === 2) setDetailImage2Key(key);
-          else if (index === 3) setDetailImage3Key(key);
-        }
+      const key = extractMediaKey(response.data?.result?.[0]);
+      if (key) {
+        if (index === 1) setDetailImage1Key(key);
+        else if (index === 2) setDetailImage2Key(key);
+        else if (index === 3) setDetailImage3Key(key);
+        setSessionMediaKeys(prev => Array.from(new Set([...prev, key])));
       }
     } catch (err: any) {
       showError(err.response?.data?.message || 'Gagal mengunggah gambar detail.');
@@ -219,6 +244,7 @@ export const ProductEditor: React.FC<ProductEditorProps> = ({
 
       if (response.data?.r2_key) {
         setFileR2Key(response.data.r2_key);
+        setSessionMediaKeys(prev => Array.from(new Set([...prev, response.data.r2_key])));
       }
     } catch (err: any) {
       showError(err.response?.data?.message || 'Gagal mengunggah file produk.');
@@ -334,23 +360,25 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
       price: Number(price),
       original_price: originalPrice ? Number(originalPrice) : null,
       status: targetStatus,
-      cover_image_key: coverImageKey,
+      cover_image_key: extractMediaKey(coverImageKey),
       cover_image_alt: coverImageAlt,
-      detail_image_1_key: detailImage1Key,
+      detail_image_1_key: extractMediaKey(detailImage1Key),
       detail_image_1_alt: detailImage1Alt,
-      detail_image_2_key: detailImage2Key,
+      detail_image_2_key: extractMediaKey(detailImage2Key),
       detail_image_2_alt: detailImage2Alt,
-      detail_image_3_key: detailImage3Key,
+      detail_image_3_key: extractMediaKey(detailImage3Key),
       detail_image_3_alt: detailImage3Alt,
       file_r2_key: fileR2Key,
       category_id: categoryId || null,
       meta_title: metaTitle,
       meta_description: metaDescription,
       created_at: product.created_at || new Date().toISOString(),
+      session_media_keys: sessionMediaKeys.map(k => extractMediaKey(k) || k),
     };
 
     try {
       await onSave(updatedProduct);
+      setSessionMediaKeys([]);
       setShowNotification(
         targetStatus === 'published' ? 'Produk berhasil dipublikasikan!' : 'Draft berhasil disimpan!'
       );
@@ -530,7 +558,7 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
                 ) : (
                   <div className="relative w-full aspect-video md:aspect-[21/9] rounded-xl overflow-hidden border border-slate-200 group">
                     <img 
-                      src={`${baseUrl}/media/${coverImageKey}`} 
+                      src={getMediaUrl(coverImageKey)} 
                       alt="Cover" 
                       className="w-full h-full object-cover"
                     />
@@ -596,7 +624,7 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
                         <div className="space-y-2 flex-1 flex flex-col">
                           <div className="relative w-full aspect-square rounded-xl overflow-hidden border border-slate-200 group">
                             <img 
-                              src={`${baseUrl}/media/${item.key}`} 
+                              src={getMediaUrl(item.key)} 
                               alt={`Detail ${item.id}`} 
                               className="w-full h-full object-cover"
                             />
@@ -643,11 +671,15 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
               <div className="border border-slate-200 rounded-xl overflow-hidden flex-1 flex flex-col">
                 {useMemo(() => (
                   <SunEditor
-                    defaultValue={description}
+                    defaultValue={product.description || ''}
                     onChange={setDescription}
                     setOptions={EDITOR_OPTIONS}
+                    onImageUploadBefore={() => {
+                      showError('Unggah media di dalam deskripsi produk dinonaktifkan. Silakan gunakan kartu Cover Gambar dan Detail Gambar.');
+                      return false;
+                    }}
                   />
-                ), [])}
+                ), [showError, product.id])}
               </div>
             </div>
 
@@ -804,8 +836,9 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
                 </div>
                 <input
                   type="text"
+                  maxLength={60}
                   value={metaTitle}
-                  onChange={(e) => setMetaTitle(e.target.value)}
+                  onChange={(e) => setMetaTitle(e.target.value.slice(0, 60))}
                   placeholder="Judul untuk Google..."
                   className={`w-full text-xs px-3 py-2 bg-slate-50 border ${metaTitle.length > 60 ? 'border-rose-300 focus:ring-rose-500' : 'border-slate-200 focus:ring-teal-500'} rounded-xl focus:ring-1 outline-none`}
                 />
@@ -819,8 +852,9 @@ Catatan  : Wajib tautan langsung (DILARANG menggunakan safelink/iklan/bit.ly).
                   </span>
                 </div>
                 <textarea
+                  maxLength={160}
                   value={metaDescription}
-                  onChange={(e) => setMetaDescription(e.target.value)}
+                  onChange={(e) => setMetaDescription(e.target.value.slice(0, 160))}
                   placeholder="Deskripsi untuk Google..."
                   rows={4}
                   className={`w-full text-xs px-3 py-2 bg-slate-50 border ${metaDescription.length > 160 ? 'border-rose-300 focus:ring-rose-500' : 'border-slate-200 focus:ring-teal-500'} rounded-xl focus:ring-1 outline-none resize-none`}

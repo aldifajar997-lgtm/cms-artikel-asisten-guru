@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { Product, ProductStatus } from '../types';
 import { formatDateTime } from '../utils/dateFormatter';
+import { getMediaUrl } from '../utils/mediaUrl';
 
 interface ProductListProps {
   products: Product[];
@@ -288,10 +289,7 @@ export const ProductList: React.FC<ProductListProps> = ({
         ) : (
           <div className="divide-y divide-slate-100">
             {filteredProducts.map((product) => {
-              const baseUrl = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:8787/api');
-              const coverUrl = product.cover_image_key 
-                ? `${baseUrl}/media/${product.cover_image_key}` 
-                : null;
+              const coverUrl = getMediaUrl(product.cover_image_key || product.cover_image_url);
 
               return (
                 <div

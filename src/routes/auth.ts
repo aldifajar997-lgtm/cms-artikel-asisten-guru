@@ -15,13 +15,16 @@ import { verifyHubJWT } from '../utils/hub-jwt'
 import { getClientIp } from '../utils/client-ip'
 import { SELLER_TERMS_MARKDOWN } from '../data/seller-terms'
 import { SELLER_PRIVACY_MARKDOWN } from '../data/seller-privacy'
+import { WRITER_TERMS_MARKDOWN } from '../data/writer-terms'
+import { detectPortal, validatePortalAccess, isEditorialStaff, isWriter, PortalType } from '../utils/rbac'
 
 const auth = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
 const loginSchema = z.object({
   email: z.string().email('Format email tidak valid').max(254, 'Email maksimal 254 karakter').trim().toLowerCase(),
   password: z.string().min(1, 'Password tidak boleh kosong').max(128, 'Password maksimal 128 karakter'),
-  'cf-turnstile-response': z.string().min(1, 'Token Turnstile diperlukan').max(4096, 'Token Turnstile tidak valid')
+  'cf-turnstile-response': z.string().min(1, 'Token Turnstile diperlukan').max(4096, 'Token Turnstile tidak valid'),
+  portal: z.enum(['seo', 'mitra']).optional()
 })
 
 auth.post('/login', rateLimit(5, 60, 'login'), zValidator('json', loginSchema), async (c) => {
@@ -102,7 +105,7 @@ auth.post('/login', rateLimit(5, 60, 'login'), zValidator('json', loginSchema), 
 
   // --- USER NORMAL ---
   const user = await c.env.DB.prepare(
-    'SELECT id, email, password_hash, is_active, token_version FROM users WHERE email = ?'
+    'SELECT id, email, password_hash, is_active, token_version, writer_status, seller_status FROM users WHERE email = ?'
   ).bind(email).first<any>()
 
   // SECURITY PATCH: Mencegah Timing Attack (Email Enumeration).
@@ -135,14 +138,51 @@ auth.post('/login', rateLimit(5, 60, 'login'), zValidator('json', loginSchema), 
 
   const permissions = roleQuery.results.map(r => r.permission_name).filter(Boolean) as string[]
   const roles = [...new Set(roleQuery.results.map(r => r.role_name).filter(Boolean) as string[])]
-  let assignedRole = roles.includes('Admin') ? 'Admin' : (roles.includes('Editor') ? 'Editor' : (roles[0] || 'user'))
-  const role = user.id === 'super_admin' ? 'super_admin' : assignedRole
+
+  // PENYELARASAN RBAC & ISOLASI DOMAIN:
+  // - Super Admin & Admin: Akses master mutlak di kedua portal (tidak pernah diblokir).
+  // - Editor & Writer: HANYA di seo.asisten-guru.id. Ditolak di portal mitra.
+  // - Manager & Seller: HANYA di mitra.asisten-guru.id. Ditolak di portal seo.
+  const portal = detectPortal(c, (c.req.valid('json') as any).portal)
+  const validation = validatePortalAccess({
+    id: user.id,
+    roles,
+    writer_status: user.writer_status,
+    seller_status: user.seller_status
+  }, portal)
+
+  if (!validation.allowed) {
+    throw new HTTPException(403, { message: validation.message })
+  }
+
+  // Khusus form login SEO: Hanya mendeteksi & mengizinkan Penulis terdaftar (approved), Tim Editorial (Editor), Admin, dan Super Admin
+  if (portal === 'seo' && user.id !== 'super_admin' && !roles.some(r => ['admin', 'super admin', 'super_admin'].includes(r.toLowerCase()))) {
+    if (user.writer_status === 'pending') {
+      throw new HTTPException(403, { 
+        message: 'Pendaftaran akun penulis Anda masih dalam peninjauan oleh Tim Editorial. Silakan cek kembali nanti.' 
+      })
+    }
+    if (user.writer_status === 'rejected') {
+      throw new HTTPException(403, { 
+        message: 'Pengajuan akun penulis Anda belum disetujui. Silakan masuk melalui Hub Asisten Guru untuk memperbarui data pengajuan.' 
+      })
+    }
+    if (!isEditorialStaff(roles) && !isWriter(roles, user.writer_status)) {
+      throw new HTTPException(403, { 
+        message: 'Formulir kredensial ini dikhususkan untuk Tim Editorial dan Penulis terdaftar. Untuk mendaftar sebagai Penulis baru, silakan gunakan tombol "Masuk / Daftar via Hub Asisten Guru".' 
+      })
+    }
+  }
+
+  const role = validation.assignedRole
 
   const payload = {
     id: user.id as string,
     email: user.email as string,
     role,
     permissions,
+    seller_status: user.seller_status || 'none',
+    writer_status: user.writer_status || 'none',
     token_version: (user as any).token_version ?? 1,
     jti: crypto.randomUUID()
   }
@@ -248,11 +288,23 @@ auth.post('/refresh', rateLimit(5, 60, 'refresh'), async (c) => {
   // Hapus token lama (Rotation — single-use refresh token)
   await c.env.DB.prepare('DELETE FROM refresh_tokens WHERE token = ?').bind(hashedInput).run()
 
-  // Re-fetch roles/permissions terbaru dari DB agar perubahan permission langsung berlaku
+  // Re-fetch roles/permissions & status terbaru dari DB real-time (Rule #5)
   let currentRole = payload.role as string
   let currentPermissions: string[] = payload.permissions || []
+  let freshSellerStatus = payload.seller_status || 'none'
+  let freshWriterStatus = payload.writer_status || 'none'
+  let freshTokenVersion: number | undefined = undefined
+
+  const portal = detectPortal(c)
 
   if (tokenRecord.user_id !== 'super_admin') {
+    const userRow = await c.env.DB.prepare('SELECT seller_status, writer_status, token_version FROM users WHERE id = ?').bind(tokenRecord.user_id).first<{ seller_status: string; writer_status: string; token_version: number | null }>()
+    if (userRow) {
+      freshSellerStatus = userRow.seller_status || 'none'
+      freshWriterStatus = userRow.writer_status || 'none'
+      freshTokenVersion = userRow.token_version ?? 1
+    }
+
     const roleQuery = await c.env.DB.prepare(`
       SELECT r.name as role_name, p.name as permission_name
       FROM user_roles ur
@@ -264,20 +316,23 @@ auth.post('/refresh', rateLimit(5, 60, 'refresh'), async (c) => {
 
     currentPermissions = roleQuery.results.map(r => r.permission_name).filter(Boolean) as string[]
     const roles = [...new Set(roleQuery.results.map(r => r.role_name).filter(Boolean) as string[])]
-    currentRole = roles.includes('Admin') ? 'Admin' : (roles.includes('Editor') ? 'Editor' : (roles.includes('Seller') ? 'seller' : (roles[0] || 'user')))
+
+    // Validasi apakah sesi user sah untuk portal aktif ini
+    const validation = validatePortalAccess({
+      id: tokenRecord.user_id as string,
+      roles: roles as string[],
+      writer_status: freshWriterStatus as string,
+      seller_status: freshSellerStatus as string
+    }, portal)
+
+    if (!validation.allowed) {
+      deleteCookie(c, 'refresh_token', { path: '/' })
+      throw new HTTPException(403, { message: validation.message })
+    }
+
+    currentRole = validation.assignedRole
   } else {
     currentRole = 'super_admin'
-  }
-
-  // Refresh status seller & token_version real-time dari database D1
-  let freshSellerStatus = payload.seller_status
-  let freshTokenVersion: number | undefined = undefined
-  if (tokenRecord.user_id !== 'super_admin') {
-    const userRow = await c.env.DB.prepare('SELECT seller_status, token_version FROM users WHERE id = ?').bind(tokenRecord.user_id).first<{ seller_status: string; token_version: number | null }>()
-    if (userRow) {
-      freshSellerStatus = userRow.seller_status
-      freshTokenVersion = userRow.token_version ?? 1
-    }
   }
 
   const newPayload = {
@@ -286,6 +341,7 @@ auth.post('/refresh', rateLimit(5, 60, 'refresh'), async (c) => {
     role: currentRole,
     permissions: currentPermissions,
     seller_status: freshSellerStatus,
+    writer_status: freshWriterStatus,
     token_version: freshTokenVersion,
     jti: crypto.randomUUID()
   }
@@ -550,11 +606,73 @@ auth.get('/terms/seller', rateLimit(60, 60, 'terms_seller'), async (c) => {
   }
 })
 
+// --- SYARAT & KETENTUAN KONTRIBUTOR PENULIS ARTIKEL ---
+auth.get('/terms/writer', rateLimit(60, 60, 'terms_writer'), async (c) => {
+  const cacheKey = 'cache:terms_writer'
+
+  // 1. Coba baca dari Edge KV Cache
+  try {
+    const cached = await c.env.KV.get(cacheKey, 'json')
+    if (cached) {
+      return c.json(cached, 200, {
+        'Cache-Control': 'public, max-age=1800, s-maxage=86400'
+      })
+    }
+  } catch (err) {
+    console.error('KV cache read error for writer terms:', err)
+  }
+
+  // 2. Jika cache miss, ambil dari D1 legal_documents
+  try {
+    let doc = await c.env.DB.prepare(
+      "SELECT id, title, content, version, updated_at FROM legal_documents WHERE id = 'writer_terms' AND is_published = 1"
+    ).first<{ id: string; title: string; content: string; version: number; updated_at: string }>()
+
+    if (!doc) {
+      await c.env.DB.prepare(`
+        INSERT OR IGNORE INTO legal_documents (id, title, content, version, is_published, updated_at)
+        VALUES ('writer_terms', 'Syarat dan Ketentuan Kontributor Penulis Asisten Guru', ?, 1, 1, CURRENT_TIMESTAMP)
+      `).bind(WRITER_TERMS_MARKDOWN).run()
+      doc = {
+        id: 'writer_terms',
+        title: 'Syarat dan Ketentuan Kontributor Penulis Asisten Guru',
+        content: WRITER_TERMS_MARKDOWN,
+        version: 1,
+        updated_at: new Date().toISOString()
+      }
+    }
+
+    const payload = {
+      title: doc.title,
+      markdown: doc.content,
+      version: doc.version,
+      updated_at: doc.updated_at
+    }
+
+    // Simpan ke KV Cache dengan TTL 24 jam (86400 detik)
+    c.executionCtx.waitUntil(
+      c.env.KV.put(cacheKey, JSON.stringify(payload), { expirationTtl: 86400 })
+        .catch(err => console.error('Failed to cache writer terms:', err))
+    )
+
+    return c.json(payload, 200, {
+      'Cache-Control': 'public, max-age=1800, s-maxage=86400'
+    })
+  } catch (err) {
+    console.error('Failed to load writer terms from D1, fallback to static:', err)
+    return c.json({
+      title: 'Syarat dan Ketentuan Kontributor Penulis Asisten Guru',
+      markdown: WRITER_TERMS_MARKDOWN,
+      version: 1,
+      updated_at: new Date().toISOString()
+    })
+  }
+})
+
 // --- SSO ASISTEN GURU (HUB IDENTITY PROVIDER) ---
 
 auth.get('/sso/hub/init', rateLimit(10, 60, 'sso_hub_init'), async (c) => {
   const hubUrl = c.env.HUB_URL || 'https://asisten-guru.id'
-  const appId = c.env.HUB_APP_ID || 'mitra-asisten-guru'
   const state = crypto.randomUUID()
 
   // ANTI-HIJACKING & ANTI-PHISHING: Strict Host Whitelist
@@ -563,33 +681,58 @@ auth.get('/sso/hub/init', rateLimit(10, 60, 'sso_hub_init'), async (c) => {
   // guna mencegah Loopback Token Interception & Localhost Hijacking (RFC 8252).
   const isDevEnv = (c.env as any).ENVIRONMENT === 'development' || (c.env as any).ENVIRONMENT === 'local'
 
-  const ALLOWED_MITRA_HOSTS = [
+  const ALLOWED_SSO_HOSTS = [
+    'seo.asisten-guru.id',
+    'asisten-guru.my.id',
     'mitra.asisten-guru.id',
     'mitra.asisten-guru.my.id',
     'ui-mitra.pages.dev'
   ]
 
   if (isDevEnv) {
-    ALLOWED_MITRA_HOSTS.push('localhost', '127.0.0.1')
+    ALLOWED_SSO_HOSTS.push('localhost', '127.0.0.1')
   }
 
   const rawHostHeader = c.req.header('X-Forwarded-Host') || c.req.header('Host') || ''
   const hostnameOnly = rawHostHeader.split(':')[0].toLowerCase()
 
-  let safeHost = 'mitra.asisten-guru.id'
+  let safeHost = 'seo.asisten-guru.id'
   let safeProto = 'https'
 
-  if (ALLOWED_MITRA_HOSTS.includes(hostnameOnly)) {
+  if (ALLOWED_SSO_HOSTS.includes(hostnameOnly)) {
     if (isDevEnv && (hostnameOnly === 'localhost' || hostnameOnly === '127.0.0.1')) {
       safeHost = rawHostHeader // sertakan port pada local dev (misal localhost:5173)
       safeProto = (c.req.header('X-Forwarded-Proto') || 'http').toLowerCase()
+    } else if (hostnameOnly === 'asisten-guru.my.id' || hostnameOnly === 'seo.asisten-guru.id') {
+      // JANGAN PERNAH ekspose asisten-guru.my.id, selalu lemparkan ke domain resmi seo.asisten-guru.id
+      safeHost = 'seo.asisten-guru.id'
+      safeProto = 'https'
+    } else if (hostnameOnly === 'mitra.asisten-guru.my.id' || hostnameOnly === 'mitra.asisten-guru.id' || rawHostHeader.includes('mitra')) {
+      // JANGAN PERNAH ekspose mitra.asisten-guru.my.id, selalu lemparkan ke domain resmi mitra.asisten-guru.id
+      safeHost = 'mitra.asisten-guru.id'
+      safeProto = 'https'
     } else {
       safeHost = hostnameOnly
       safeProto = 'https'
     }
+  } else if (rawHostHeader.includes('mitra')) {
+    safeHost = 'mitra.asisten-guru.id'
   }
 
-  // Redirect ke root origin domain mitra yang sah karena App.tsx SPA menangani callback di root ('/')
+  // Tentukan appId:
+  // Default untuk SEO Studio: seo-60936.
+  // Jika origin adalah domain mitra, gunakan HUB_APP_ID / mitra-asisten-guru.
+  const requestedAppId = c.req.query('app_id')
+  let appId = 'seo-60936'
+  if (requestedAppId && requestedAppId.trim()) {
+    appId = requestedAppId.trim()
+  } else if (safeHost.includes('mitra')) {
+    appId = c.env.HUB_APP_ID || 'mitra-asisten-guru'
+  } else {
+    appId = 'seo-60936'
+  }
+
+  // Redirect ke root origin domain yang sah karena App.tsx SPA menangani callback di root ('/')
   const callbackUrl = `${safeProto}://${safeHost}/`
 
   // Simpan state ke D1 dengan masa berlaku 10 menit
@@ -632,7 +775,7 @@ auth.post('/sso/hub/callback', rateLimit(10, 60, 'sso_hub_callback'), zValidator
   const expectedAppId = c.env.HUB_APP_ID || 'mitra-asisten-guru'
 
   if (c.env.HUB_PUBLIC_KEY) {
-    hubPayload = await verifyHubJWT(token, c.env.HUB_PUBLIC_KEY, [expectedAppId, 'mitra-seller', 'mitra-asisten-guru'])
+    hubPayload = await verifyHubJWT(token, c.env.HUB_PUBLIC_KEY, ['seo-60936', expectedAppId, 'mitra-seller', 'mitra-asisten-guru'])
   } else {
     // Fallback development jika belum pasang public key
     hubPayload = await verifyToken(token, c.env.JWT_SECRET)
@@ -644,7 +787,7 @@ auth.post('/sso/hub/callback', rateLimit(10, 60, 'sso_hub_callback'), zValidator
 
   const hubAccountId = String(hubPayload.sub || hubPayload.hub_account_id || hubPayload.id || '')
   const email = (hubPayload.email || '').trim().toLowerCase()
-  const name = hubPayload.name || 'Mitra Kreator'
+  const name = hubPayload.name || 'Pengguna Asisten Guru'
   const avatarUrl = hubPayload.avatar_url || null
   const rawHubPhone = String(
     hubPayload.whatsapp || 
@@ -671,7 +814,7 @@ auth.post('/sso/hub/callback', rateLimit(10, 60, 'sso_hub_callback'), zValidator
 
   // 3. Upsert User ke Database D1
   let user = await c.env.DB.prepare(
-    'SELECT id, email, name, avatar_url, phone_number, is_active, seller_status, token_version FROM users WHERE hub_account_id = ? OR email = ?'
+    'SELECT id, email, name, avatar_url, phone_number, is_active, seller_status, writer_status, token_version FROM users WHERE hub_account_id = ? OR email = ?'
   ).bind(hubAccountId, email).first<any>()
 
   if (user) {
@@ -688,6 +831,10 @@ auth.post('/sso/hub/callback', rateLimit(10, 60, 'sso_hub_callback'), zValidator
       updates.push("seller_status = 'none'")
       user.seller_status = 'none'
     }
+    if (!user.writer_status) {
+      updates.push("writer_status = 'none'")
+      user.writer_status = 'none'
+    }
     if (hubAccountId && !user.hub_account_id) {
       updates.push("hub_account_id = ?")
       bindings.push(hubAccountId)
@@ -701,7 +848,7 @@ auth.post('/sso/hub/callback', rateLimit(10, 60, 'sso_hub_callback'), zValidator
       bindings.push(name)
       user.name = name
     }
-    // Prefill nomor HP dari Hub jika user di Mitra belum mengaturnya
+    // Prefill nomor HP dari Hub jika user belum mengaturnya
     if (cleanHubPhone && !user.phone_number) {
       updates.push("phone_number = ?")
       bindings.push(cleanHubPhone)
@@ -714,20 +861,22 @@ auth.post('/sso/hub/callback', rateLimit(10, 60, 'sso_hub_callback'), zValidator
       await c.env.DB.prepare(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`).bind(...bindings).run()
     }
 
-    // SECURITY HARDENING: Hanya sematkan role-seller jika status kemitraan sudah disetujui ('approved')
-    // User dengan status 'none', 'pending', atau 'rejected' TIDAK diberikan hak akses seller produk
+    // SECURITY HARDENING: Hanya sematkan role jika status kurasi sudah disetujui ('approved')
     if (user.seller_status === 'approved') {
       await c.env.DB.prepare("INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, 'role-seller')").bind(user.id).run()
     }
+    if (user.writer_status === 'approved') {
+      await c.env.DB.prepare("INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, 'role-writer')").bind(user.id).run()
+    }
   } else {
-    // Pengguna Baru: Daftarkan sebagai Seller baru dengan status 'none' (belum disetujui, belum memiliki role-seller)
+    // Pengguna Baru: Daftarkan akun baru dengan writer_status 'none' (menunggu onboarding kurasi)
     const newUserId = crypto.randomUUID()
     const randomPw = crypto.randomUUID() + crypto.randomUUID()
     const hashedPw = await hashPassword(randomPw)
 
     await c.env.DB.prepare(`
-      INSERT INTO users (id, email, name, avatar_url, phone_number, hub_account_id, seller_status, is_active, password_hash)
-      VALUES (?, ?, ?, ?, ?, ?, 'none', 1, ?)
+      INSERT INTO users (id, email, name, avatar_url, phone_number, hub_account_id, seller_status, writer_status, is_active, password_hash)
+      VALUES (?, ?, ?, ?, ?, ?, 'none', 'none', 1, ?)
     `).bind(newUserId, email, name, avatarUrl, cleanHubPhone || null, hubAccountId || null, hashedPw).run()
 
     user = {
@@ -737,7 +886,8 @@ auth.post('/sso/hub/callback', rateLimit(10, 60, 'sso_hub_callback'), zValidator
       avatar_url: avatarUrl,
       phone_number: cleanHubPhone || null,
       is_active: 1,
-      seller_status: 'none'
+      seller_status: 'none',
+      writer_status: 'none'
     }
   }
 
@@ -753,8 +903,26 @@ auth.post('/sso/hub/callback', rateLimit(10, 60, 'sso_hub_callback'), zValidator
 
   const permissions = roleQuery.results.map(r => r.permission_name).filter(Boolean) as string[]
   const roles = [...new Set(roleQuery.results.map(r => r.role_name).filter(Boolean) as string[])]
-  let assignedRole = roles.includes('Admin') ? 'Admin' : (roles.includes('Editor') ? 'Editor' : (roles.includes('Seller') ? 'seller' : (roles[0] || 'user')))
-  const role = user.id === 'super_admin' ? 'super_admin' : assignedRole
+
+  // Tentukan portal asal request berdasarkan redirect_uri dari state OAuth
+  const portal: PortalType = (stateRecord.redirect_uri && stateRecord.redirect_uri.includes('mitra')) ? 'mitra' : 'seo'
+
+  // Validasi RBAC Portal & Penyelarasan Peran:
+  // - Super Admin & Admin: Diizinkan di kedua portal (Master Control).
+  // - Editor & Writer: HANYA di seo.asisten-guru.id. Ditolak jika login di mitra.
+  // - Manager & Seller: HANYA di mitra.asisten-guru.id. Ditolak jika login di seo.
+  const validation = validatePortalAccess({
+    id: user.id,
+    roles,
+    writer_status: user.writer_status,
+    seller_status: user.seller_status
+  }, portal)
+
+  if (!validation.allowed) {
+    throw new HTTPException(403, { message: validation.message })
+  }
+
+  const role = validation.assignedRole
 
   // 5. Terbitkan Sesi Aman (JWT + HttpOnly Cookie Refresh Token)
   const sessionPayload = {
@@ -762,7 +930,8 @@ auth.post('/sso/hub/callback', rateLimit(10, 60, 'sso_hub_callback'), zValidator
     email: user.email,
     role,
     permissions,
-    seller_status: user.seller_status,
+    seller_status: user.seller_status || 'none',
+    writer_status: user.writer_status || 'none',
     token_version: user.token_version ?? 1,
     jti: crypto.randomUUID()
   }
@@ -792,16 +961,19 @@ auth.post('/sso/hub/callback', rateLimit(10, 60, 'sso_hub_callback'), zValidator
 
   return c.json({
     access_token: accessToken,
-    seller_status: user.seller_status,
+    seller_status: user.seller_status || 'none',
+    writer_status: user.writer_status || 'none',
     user: {
       id: user.id,
       name: user.name,
       email: user.email,
       avatar_url: user.avatar_url,
       phone_number: user.phone_number || null,
-      seller_status: user.seller_status
+      seller_status: user.seller_status || 'none',
+      writer_status: user.writer_status || 'none'
     }
   })
 })
 
 export default auth
+

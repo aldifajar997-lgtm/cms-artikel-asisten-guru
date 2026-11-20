@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { zValidator } from '@hono/zod-validator'
 import { Bindings, Variables } from '../types'
-import { authMiddleware, requirePermission } from '../middlewares/auth'
+import { authMiddleware } from '../middlewares/auth'
 import { hashPassword, comparePassword, hashToken } from '../utils/hash'
 import { HTTPException } from 'hono/http-exception'
 import { getCookie } from 'hono/cookie'
@@ -11,11 +11,14 @@ import { rateLimit } from '../middlewares/rate-limit'
 import { getPagination } from '../utils/pagination'
 import { getSafeFrontendUrl } from '../utils/url'
 import xss from 'xss'
-import { invalidateProductCaches } from './products'
-import { validateStoreSlug, RESERVED_STORE_SLUGS, slugify, checkHubAppConflict } from '../utils/slug'
+import { invalidateProductCaches, isPartnershipOrProductManager } from './products'
+import { validateStoreSlug, checkHubAppConflict } from '../utils/slug'
 import { verifyToken } from '../utils/jwt'
+import { compileTemplate, getWhatsAppTemplate, sendWhatsAppNotification, buildWhatsAppChatUrl, recordAdminAuditLog } from '../services/notification'
 
 const cleanText = (val: string) => xss(val, { whiteList: {}, stripIgnoreTag: true, stripIgnoreTagBody: ['script'] })
+
+const getMediaDb = (env: Bindings): D1Database => env.DB_MEDIA || env.DB
 
 const toAbsoluteMediaUrl = (origin: string, url: unknown): string | null => {
   if (!url || typeof url !== 'string') return null
@@ -26,13 +29,24 @@ const toAbsoluteMediaUrl = (origin: string, url: unknown): string | null => {
   return trimmed.startsWith('/') ? `${origin}${trimmed}` : `${origin}/${trimmed}`
 }
 
+const resolveStoreBackgroundOutputUrl = (origin: string, url: unknown): string | null => {
+  if (!url || typeof url !== 'string') return null
+  const trimmed = url.trim()
+  if (!trimmed) return null
+  // Preset wallpaper bawaan ui-mitra dihosting di mitra.asisten-guru.id, bukan di worker API cms.asisten-guru.my.id
+  if (trimmed.startsWith('/background-appearance/')) {
+    return `https://mitra.asisten-guru.id${trimmed}`
+  }
+  return toAbsoluteMediaUrl(origin, trimmed)
+}
+
 export const invalidateAuthorCache = (env: Bindings, executionCtx: { waitUntil: (p: Promise<any>) => void }, userId: string, storeSlug?: string | null) => {
   if (env.KV) {
     executionCtx.waitUntil(
       Promise.all([
-        env.KV.delete(`cache:author:${userId}`).catch(() => {}),
-        env.KV.delete(`cache:store:${userId}`).catch(() => {}),
-        storeSlug ? env.KV.delete(`cache:store:${storeSlug}`).catch(() => {}) : Promise.resolve()
+        env.KV.delete(`cache:author:${userId}`).catch(() => { }),
+        env.KV.delete(`cache:store:${userId}`).catch(() => { }),
+        storeSlug ? env.KV.delete(`cache:store:${storeSlug}`).catch(() => { }) : Promise.resolve()
       ])
     )
   }
@@ -183,33 +197,75 @@ users.get('/author/:id', async (c) => {
       })
     }
   }
-  
+
   // Hanya menyeleksi field yang aman untuk publik, dan memastikan user aktif serta tidak disuspend jika seller
   const author = await c.env.DB.prepare(`
     SELECT u.id, u.name, u.avatar_url, u.cover_url, u.bio, u.portfolio_url, u.primary_niche,
            u.social_linkedin, u.social_twitter, u.social_instagram, u.social_facebook, u.social_tiktok,
            u.store_name, u.store_description, u.store_appearance, u.store_slug,
+           COALESCE(u.writer_status, 'none') as writer_status,
+           u.seller_status,
            u.created_at as joined_at,
-           (SELECT COUNT(*) FROM products p WHERE p.author_id = u.id AND p.status = 'published') as total_products,
-           (SELECT COALESCE(SUM(p.sales_count), 0) FROM products p WHERE p.author_id = u.id AND p.status = 'published') as total_sales,
-           (SELECT COUNT(*) FROM product_reviews pr JOIN products p ON pr.product_id = p.id WHERE p.author_id = u.id) as total_reviews,
-           (SELECT ROUND(COALESCE(AVG(pr.rating), 0), 1) FROM product_reviews pr JOIN products p ON pr.product_id = p.id WHERE p.author_id = u.id) as average_rating
+           0 as total_articles,
+           0 as total_products,
+           0 as total_sales,
+           0 as total_reviews,
+           0 as average_rating
     FROM users u
     WHERE (u.id = ? OR LOWER(u.store_slug) = LOWER(?)) 
       AND u.is_active = 1
-      AND (u.seller_status IS NULL OR u.seller_status = 'approved' OR u.id = 'super_admin')
   `).bind(targetId, targetId).first<any>()
 
   if (!author) {
     throw new HTTPException(404, { message: 'Penulis tidak ditemukan atau tidak aktif.' })
   }
 
+  const dbPosts = c.env.DB_POSTS || c.env.DB
+  const dbProducts = c.env.DB_PRODUCTS || c.env.DB
+
+  try {
+    const aCount = await dbPosts.prepare("SELECT COUNT(*) as cnt FROM posts WHERE author_id = ? AND status = 'published'").bind(author.id).first<{ cnt: number }>()
+    if (aCount && aCount.cnt !== undefined) {
+      author.total_articles = Number(aCount.cnt) || 0
+    }
+  } catch { }
+
+  const isEligibleAuthor =
+    author.writer_status === 'approved' ||
+    author.seller_status === 'approved' ||
+    author.id === 'super_admin' ||
+    author.total_articles > 0
+
+  delete author.seller_status
+
+  if (!isEligibleAuthor) {
+    throw new HTTPException(404, { message: 'Penulis tidak ditemukan atau tidak aktif.' })
+  }
+
+  try {
+    const pStats = await dbProducts.prepare(`
+      SELECT 
+        COUNT(*) as total_products,
+        COALESCE(SUM(sales_count), 0) as total_sales,
+        (SELECT COUNT(*) FROM product_reviews pr JOIN products p2 ON pr.product_id = p2.id WHERE p2.author_id = ?) as total_reviews,
+        (SELECT ROUND(COALESCE(AVG(pr.rating), 0), 1) FROM product_reviews pr JOIN products p2 ON pr.product_id = p2.id WHERE p2.author_id = ?) as average_rating
+      FROM products
+      WHERE author_id = ? AND status = 'published'
+    `).bind(author.id, author.id, author.id).first<any>()
+    if (pStats) {
+      author.total_products = Number(pStats.total_products) || 0
+      author.total_sales = Number(pStats.total_sales) || 0
+      author.total_reviews = Number(pStats.total_reviews) || 0
+      author.average_rating = Number(pStats.average_rating) || 0
+    }
+  } catch { }
+
   let parsedAppearance = { ...DEFAULT_STORE_APPEARANCE }
   if (author.store_appearance) {
     try {
       const raw = typeof author.store_appearance === 'string' ? JSON.parse(author.store_appearance as string) : author.store_appearance
       parsedAppearance = mergeStoreAppearance(raw, author)
-    } catch {}
+    } catch { }
   } else {
     parsedAppearance = mergeStoreAppearance({}, author)
   }
@@ -219,13 +275,13 @@ users.get('/author/:id', async (c) => {
   // Konversi URL gambar latar toko menjadi URL absolut untuk konsumen eksternal (Hub Asisten Guru / buyer)
   if (parsedAppearance && typeof parsedAppearance === 'object' && parsedAppearance.background) {
     if (parsedAppearance.background.imageUrl) {
-      parsedAppearance.background.imageUrl = toAbsoluteMediaUrl(origin, parsedAppearance.background.imageUrl)
+      parsedAppearance.background.imageUrl = resolveStoreBackgroundOutputUrl(origin, parsedAppearance.background.imageUrl)
     }
   }
 
   // Resolusi Produk Unggulan: Sertakan metadata resmi modul dan cegah kartu rusak jika produk sudah diarsipkan/dihapus
   if (parsedAppearance.featuredProduct?.enabled && parsedAppearance.featuredProduct?.productId) {
-    const featuredProd = await c.env.DB.prepare(`
+    const featuredProd = await dbProducts.prepare(`
       SELECT id, title, slug, price, original_price, cover_image_key, average_rating, sales_count
       FROM products
       WHERE id = ? AND author_id = ? AND status = 'published'
@@ -245,7 +301,7 @@ users.get('/author/:id', async (c) => {
     } else {
       parsedAppearance.featuredProduct.enabled = false
       parsedAppearance.featuredProduct.productId = null
-      ;(parsedAppearance.featuredProduct as any).productDetails = null
+        ; (parsedAppearance.featuredProduct as any).productDetails = null
     }
   }
 
@@ -258,7 +314,7 @@ users.get('/author/:id', async (c) => {
 
   if (c.env.KV) {
     c.executionCtx.waitUntil(
-      c.env.KV.put(cacheKey, JSON.stringify(mappedAuthor), { expirationTtl: 300 }).catch(() => {})
+      c.env.KV.put(cacheKey, JSON.stringify(mappedAuthor), { expirationTtl: 300 }).catch(() => { })
     )
   }
 
@@ -288,10 +344,10 @@ users.get('/store/:slug', async (c) => {
            u.social_linkedin, u.social_twitter, u.social_instagram, u.social_facebook, u.social_tiktok,
            u.store_name, u.store_description, u.store_appearance, u.store_slug,
            u.created_at as joined_at,
-           (SELECT COUNT(*) FROM products p WHERE p.author_id = u.id AND p.status = 'published') as total_products,
-           (SELECT COALESCE(SUM(p.sales_count), 0) FROM products p WHERE p.author_id = u.id AND p.status = 'published') as total_sales,
-           (SELECT COUNT(*) FROM product_reviews pr JOIN products p ON pr.product_id = p.id WHERE p.author_id = u.id) as total_reviews,
-           (SELECT ROUND(COALESCE(AVG(pr.rating), 0), 1) FROM product_reviews pr JOIN products p ON pr.product_id = p.id WHERE p.author_id = u.id) as average_rating
+           0 as total_products,
+           0 as total_sales,
+           0 as total_reviews,
+           0 as average_rating
     FROM users u
     WHERE (u.store_slug = ? OR u.id = ?) 
       AND u.is_active = 1
@@ -302,12 +358,31 @@ users.get('/store/:slug', async (c) => {
     throw new HTTPException(404, { message: 'Toko mitra tidak ditemukan atau sedang tidak aktif.' })
   }
 
+  const dbProducts = c.env.DB_PRODUCTS || c.env.DB
+  try {
+    const pStats = await dbProducts.prepare(`
+      SELECT 
+        COUNT(*) as total_products,
+        COALESCE(SUM(sales_count), 0) as total_sales,
+        (SELECT COUNT(*) FROM product_reviews pr JOIN products p2 ON pr.product_id = p2.id WHERE p2.author_id = ?) as total_reviews,
+        (SELECT ROUND(COALESCE(AVG(pr.rating), 0), 1) FROM product_reviews pr JOIN products p2 ON pr.product_id = p2.id WHERE p2.author_id = ?) as average_rating
+      FROM products
+      WHERE author_id = ? AND status = 'published'
+    `).bind(author.id, author.id, author.id).first<any>()
+    if (pStats) {
+      author.total_products = Number(pStats.total_products) || 0
+      author.total_sales = Number(pStats.total_sales) || 0
+      author.total_reviews = Number(pStats.total_reviews) || 0
+      author.average_rating = Number(pStats.average_rating) || 0
+    }
+  } catch { }
+
   let parsedAppearance = { ...DEFAULT_STORE_APPEARANCE }
   if (author.store_appearance) {
     try {
       const raw = typeof author.store_appearance === 'string' ? JSON.parse(author.store_appearance as string) : author.store_appearance
       parsedAppearance = mergeStoreAppearance(raw, author)
-    } catch {}
+    } catch { }
   } else {
     parsedAppearance = mergeStoreAppearance({}, author)
   }
@@ -316,12 +391,12 @@ users.get('/store/:slug', async (c) => {
 
   if (parsedAppearance && typeof parsedAppearance === 'object' && parsedAppearance.background) {
     if (parsedAppearance.background.imageUrl) {
-      parsedAppearance.background.imageUrl = toAbsoluteMediaUrl(origin, parsedAppearance.background.imageUrl)
+      parsedAppearance.background.imageUrl = resolveStoreBackgroundOutputUrl(origin, parsedAppearance.background.imageUrl)
     }
   }
 
   if (parsedAppearance.featuredProduct?.enabled && parsedAppearance.featuredProduct?.productId) {
-    const featuredProd = await c.env.DB.prepare(`
+    const featuredProd = await dbProducts.prepare(`
       SELECT id, title, slug, price, original_price, cover_image_key, average_rating, sales_count
       FROM products
       WHERE id = ? AND author_id = ? AND status = 'published'
@@ -341,7 +416,7 @@ users.get('/store/:slug', async (c) => {
     } else {
       parsedAppearance.featuredProduct.enabled = false
       parsedAppearance.featuredProduct.productId = null
-      ;(parsedAppearance.featuredProduct as any).productDetails = null
+        ; (parsedAppearance.featuredProduct as any).productDetails = null
     }
   }
 
@@ -354,7 +429,7 @@ users.get('/store/:slug', async (c) => {
 
   if (c.env.KV) {
     c.executionCtx.waitUntil(
-      c.env.KV.put(cacheKey, JSON.stringify(mappedAuthor), { expirationTtl: 300 }).catch(() => {})
+      c.env.KV.put(cacheKey, JSON.stringify(mappedAuthor), { expirationTtl: 300 }).catch(() => { })
     )
   }
 
@@ -397,7 +472,7 @@ users.get('/check-slug', rateLimit(100, 60, 'check_slug'), async (c) => {
       if (payload && (payload as any).type === 'access') {
         currentUserId = (payload as any).id
       }
-    } catch {}
+    } catch { }
   }
 
   const existing = await c.env.DB.prepare(
@@ -421,7 +496,7 @@ users.use('*', authMiddleware)
 
 users.get('/me', rateLimit(500, 60, 'get_me'), async (c) => {
   const user = c.get('user')
-  
+
   const dbUser = await c.env.DB.prepare(`
     SELECT u.id, u.email, u.name, u.avatar_url, u.is_active, u.created_at, GROUP_CONCAT(r.name, ', ') as role,
            u.bio, u.portfolio_url, u.target_min_words, u.target_keyword_density, 
@@ -429,10 +504,13 @@ users.get('/me', rateLimit(500, 60, 'get_me'), async (c) => {
            u.social_linkedin, u.social_twitter, u.social_instagram, u.social_facebook, u.social_tiktok,
            u.cover_url,
            u.seller_status, u.seller_applied_at, u.seller_approved_at, u.seller_rejection_reason,
+           u.writer_status, u.writer_applied_at, u.writer_approved_at, u.writer_rejection_reason,
+           u.writing_experience, u.writing_sample_url, u.writing_motivation,
            u.bank_name, u.bank_account_number, u.bank_account_holder, u.hub_account_id,
            u.seller_sample_photos,
            u.personal_address, u.gender, u.birth_date, u.store_name, u.store_description, u.store_address,
-           u.store_appearance, u.store_slug, u.phone_number
+           u.store_appearance, u.store_slug, u.phone_number,
+           COALESCE(u.mcp_blacklisted, 0) as mcp_blacklisted, u.mcp_blacklisted_at, u.mcp_blacklist_reason
     FROM users u
     LEFT JOIN user_roles ur ON u.id = ur.user_id
     LEFT JOIN roles r ON ur.role_id = r.id
@@ -441,16 +519,24 @@ users.get('/me', rateLimit(500, 60, 'get_me'), async (c) => {
   `).bind(user.id).first()
 
   if (dbUser) {
-    if (dbUser.id === 'super_admin') {
-      dbUser.role = 'super_admin'
-      // If email is missing, fallback to env variable if possible, though it shouldn't be missing now
+    const rawUser = dbUser as any
+    const isSA = rawUser.id === 'super_admin' || (c.env.SUPER_ADMIN_EMAIL && rawUser.email === c.env.SUPER_ADMIN_EMAIL)
+    const rolesStr = String(rawUser.role || '').toLowerCase()
+    const isEditorialStaffUser = isSA || rolesStr.includes('admin') || rolesStr.includes('editor') || rolesStr.includes('super admin') || rolesStr.includes('super_admin')
+
+    if (isSA) {
+      rawUser.role = rawUser.role ? `${rawUser.role}, super_admin` : 'super_admin'
+      rawUser.writer_status = 'approved'
+      rawUser.seller_status = 'approved'
+    } else if (isEditorialStaffUser) {
+      rawUser.writer_status = 'approved'
     }
     let samplePhotos: string[] = []
     if (dbUser.seller_sample_photos) {
       try {
         const parsed = JSON.parse(dbUser.seller_sample_photos as string)
         if (Array.isArray(parsed)) samplePhotos = parsed
-      } catch {}
+      } catch { }
     }
     (dbUser as any).seller_sample_photos = samplePhotos
 
@@ -459,7 +545,7 @@ users.get('/me', rateLimit(500, 60, 'get_me'), async (c) => {
       try {
         const raw = typeof dbUser.store_appearance === 'string' ? JSON.parse(dbUser.store_appearance as string) : dbUser.store_appearance
         appearance = mergeStoreAppearance(raw)
-      } catch {}
+      } catch { }
     }
     (dbUser as any).store_appearance = appearance
 
@@ -469,6 +555,7 @@ users.get('/me', rateLimit(500, 60, 'get_me'), async (c) => {
   if (user.role === 'super_admin') {
     return c.json({
       id: 'super_admin', email: user.email, name: 'Super Admin', role: 'super_admin',
+      writer_status: 'approved',
       avatar_url: null, bio: null, portfolio_url: null, primary_niche: null,
       target_min_words: null, target_keyword_density: null,
       preferred_tone: null, main_language: null,
@@ -478,7 +565,7 @@ users.get('/me', rateLimit(500, 60, 'get_me'), async (c) => {
       is_active: 1, created_at: new Date().toISOString()
     })
   }
-  
+
   throw new HTTPException(404, { message: 'User tidak ditemukan' })
 })
 
@@ -529,8 +616,8 @@ const updateMeSchema = z.object({
 users.put('/me', rateLimit(10, 60, 'update_me'), zValidator('json', updateMeSchema), async (c) => {
   const user = c.get('user')
 
-  const { 
-    name, avatar_url, cover_url, bio, portfolioUrl, targetMinWords, targetKeywordDensity, 
+  const {
+    name, avatar_url, cover_url, bio, portfolioUrl, targetMinWords, targetKeywordDensity,
     preferredTone, mainLanguage, monthlyArticleGoal, monthlyWordGoal, primaryNiche, primary_niche,
     socialLinkedin, socialTwitter, socialInstagram, socialFacebook, socialTiktok,
     bank_name, bank_account_number, bank_account_holder,
@@ -627,16 +714,18 @@ users.put('/me', rateLimit(10, 60, 'update_me'), zValidator('json', updateMeSche
     throw new HTTPException(400, { message: 'Foto avatar tidak valid. Silakan unggah ulang.' })
   }
 
-  // Validasi kategori niche resmi yang diatur admin (seller tidak bisa buat kategori sendiri)
-  if (selectedNiche) {
-    const validCat = await c.env.DB.prepare(
+  // Validasi kategori niche resmi toko mitra HANYA jika request merupakan pembaruan etalase toko (seller)
+  const isStoreUpdate = store_name !== undefined || store_slug !== undefined || store_address !== undefined
+  if (isStoreUpdate && selectedNiche) {
+    const dbProducts = c.env.DB_PRODUCTS || c.env.DB
+    const validCat = await dbProducts.prepare(
       "SELECT id FROM categories WHERE name = ? AND (type = 'product' OR type IS NULL)"
     ).bind(selectedNiche).first()
     if (!validCat) {
       throw new HTTPException(400, { message: 'Kategori utama yang dipilih tidak valid atau belum terdaftar dalam pengaturan admin.' })
     }
   }
-  
+
   // Allow clearing avatar_url or name by transforming empty string to null
   const finalName = name === '' || name === undefined ? null : name;
   const finalAvatar = avatar_url === '' ? null : (avatar_url || undefined);
@@ -654,7 +743,7 @@ users.put('/me', rateLimit(10, 60, 'update_me'), zValidator('json', updateMeSche
     if (match && match[1] && match[1].startsWith(`${user.id}-`)) {
       const oldKey = `avatars/${match[1]}`;
       await c.env.R2.delete(oldKey).catch(() => console.error('Gagal menghapus avatar lama dari R2 di PUT /me', oldKey));
-      await c.env.DB.prepare('DELETE FROM media WHERE r2_key = ? AND (uploaded_by = ? OR uploaded_by IS NULL)').bind(oldKey, user.id).run();
+      await getMediaDb(c.env).prepare('DELETE FROM media WHERE r2_key = ? AND (uploaded_by = ? OR uploaded_by IS NULL)').bind(oldKey, user.id).run();
     }
   }
 
@@ -665,7 +754,7 @@ users.put('/me', rateLimit(10, 60, 'update_me'), zValidator('json', updateMeSche
     if (match && match[1] && match[1].startsWith(`${user.id}-`)) {
       const oldKey = `covers/${match[1]}`;
       await c.env.R2.delete(oldKey).catch(() => console.error('Gagal menghapus cover lama dari R2 di PUT /me', oldKey));
-      await c.env.DB.prepare('DELETE FROM media WHERE r2_key = ? AND (uploaded_by = ? OR uploaded_by IS NULL)').bind(oldKey, user.id).run();
+      await getMediaDb(c.env).prepare('DELETE FROM media WHERE r2_key = ? AND (uploaded_by = ? OR uploaded_by IS NULL)').bind(oldKey, user.id).run();
     }
   }
 
@@ -691,14 +780,14 @@ users.put('/me', rateLimit(10, 60, 'update_me'), zValidator('json', updateMeSche
         updated_at = CURRENT_TIMESTAMP 
     WHERE id = ?
   `).bind(
-    finalName, 
+    finalName,
     avatar_url !== undefined ? 1 : 0, finalAvatar ?? null,
-    finalBio, finalPortfolio, 
-    targetMinWords ?? null, 
+    finalBio, finalPortfolio,
+    targetMinWords ?? null,
     targetKeywordDensity ?? null,
-    preferredTone || null, mainLanguage || null, 
-    monthlyArticleGoal ?? null, 
-    monthlyWordGoal ?? null, 
+    preferredTone || null, mainLanguage || null,
+    monthlyArticleGoal ?? null,
+    monthlyWordGoal ?? null,
     selectedNiche || null,
     socialLinkedin ?? null, socialTwitter ?? null, socialInstagram ?? null, socialFacebook ?? null, socialTiktok ?? null,
     cover_url !== undefined ? 1 : 0, finalCover ?? null,
@@ -727,37 +816,36 @@ users.put('/me', rateLimit(10, 60, 'update_me'), zValidator('json', updateMeSche
       VALUES ('super_admin', ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
       user.email || c.env.SUPER_ADMIN_EMAIL || 'admin@admin.com', finalName || 'Super Admin', finalAvatar, safePasswordHash,
-      finalBio, finalPortfolio, 
-      targetMinWords ?? null, 
-      targetKeywordDensity ?? null, 
-      preferredTone || null, mainLanguage || null, 
-      monthlyArticleGoal ?? null, 
-      monthlyWordGoal ?? null, 
+      finalBio, finalPortfolio,
+      targetMinWords ?? null,
+      targetKeywordDensity ?? null,
+      preferredTone || null, mainLanguage || null,
+      monthlyArticleGoal ?? null,
+      monthlyWordGoal ?? null,
       selectedNiche || null,
       socialLinkedin ?? null, socialTwitter ?? null, socialInstagram ?? null, socialFacebook ?? null, socialTiktok ?? null,
       personal_address ?? null, gender ?? null, birth_date ?? null, store_name ?? null, store_description ?? null, store_address ?? null, finalStoreSlug ?? null, phone_number ?? null
     ).run()
   }
 
-  // Sampul: hanya diproses bila field dikirim (klien lama yang tidak mengirim cover_url tidak menghapus sampul)
-  if (cover_url !== undefined) {
-    const finalCover = cover_url === '' || cover_url === null ? null : cover_url
-    const coverRow = await c.env.DB.prepare('SELECT cover_url FROM users WHERE id = ?').bind(user.id).first()
-    if (coverRow && coverRow.cover_url && coverRow.cover_url !== finalCover) {
-      const match = (coverRow.cover_url as string).match(/\/api\/media\/covers\/(.+)$/)
-      if (match && match[1] && match[1].startsWith(`${user.id}-`)) {
-        const oldKey = `covers/${match[1]}`
-        await c.env.R2.delete(oldKey).catch(() => console.error('Gagal menghapus sampul lama dari R2 di PUT /me', oldKey))
-        await c.env.DB.prepare('DELETE FROM media WHERE r2_key = ? AND (uploaded_by = ? OR uploaded_by IS NULL)').bind(oldKey, user.id).run()
-      }
-    }
-    await c.env.DB.prepare('UPDATE users SET cover_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(finalCover, user.id).run()
+
+
+  // Sinkronisasi snapshot profil penulis (author_name & author_avatar_url) di DB_POSTS
+  if (c.env.DB_POSTS) {
+    c.executionCtx.waitUntil(
+      c.env.DB_POSTS.prepare(`
+        UPDATE posts
+        SET author_name = COALESCE(?, author_name),
+            author_avatar_url = (CASE WHEN ? = 1 THEN ? ELSE author_avatar_url END)
+        WHERE author_id = ?
+      `).bind(finalName, avatar_url !== undefined ? 1 : 0, finalAvatar ?? null, user.id).run().catch(() => {})
+    )
   }
 
   const oldSlug = prevUser?.store_slug
   invalidateAuthorCache(c.env, c.executionCtx, user.id, finalStoreSlug || oldSlug)
   if (oldSlug && oldSlug !== finalStoreSlug && c.env.KV) {
-    c.executionCtx.waitUntil(c.env.KV.delete(`cache:store:${oldSlug}`).catch(() => {}))
+    c.executionCtx.waitUntil(c.env.KV.delete(`cache:store:${oldSlug}`).catch(() => { }))
   }
 
   return c.json({ message: 'Profil berhasil diperbarui.' })
@@ -777,21 +865,21 @@ const registerSellerSchema = z.object({
   }),
   gender: z.union([z.literal('Laki-laki'), z.literal('Perempuan')]),
   birth_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Format tanggal lahir tidak valid (YYYY-MM-DD)'),
-  
+
   // Biodata Toko
   store_name: z.string().min(3, 'Nama toko minimal 3 karakter').max(100, 'Nama toko maksimal 100 karakter').transform(cleanText),
   store_description: z.string().min(10, 'Deskripsi toko minimal 10 karakter').max(1000, 'Deskripsi toko maksimal 1000 karakter').transform(cleanText),
   store_address: z.string().min(5, 'Alamat toko minimal 5 karakter').max(500, 'Alamat toko maksimal 500 karakter').transform(cleanText),
-  
+
   // Contoh Foto Produk Kurasi (Wajib diunggah calon seller untuk kurasi awal)
   seller_sample_photos: z.array(z.string().max(300)).min(1, 'Unggah minimal 1 foto contoh produk untuk kurasi mutu').max(5, 'Maksimal 5 foto contoh produk'),
-  
+
   // Kategori / Niche & Rekening
   primary_niche: z.string().max(100).optional().nullable().transform(v => v ? cleanText(v) : null),
   bank_name: z.string().max(100).optional().nullable().transform(v => v ? cleanText(v) : null),
   bank_account_number: z.string().max(50).optional().nullable().transform(v => v ? cleanText(v) : null),
   bank_account_holder: z.string().max(100).optional().nullable().transform(v => v ? cleanText(v) : null),
-  
+
   // Halaman Legal (Wajib disetujui setelah membaca)
   terms_accepted: z.boolean().refine(v => v === true, {
     message: 'Anda wajib membaca dan menyetujui Syarat & Ketentuan Kemitraan'
@@ -836,14 +924,14 @@ users.post('/me/register-seller', rateLimit(5, 60, 'register_seller'), zValidato
       if (p.startsWith('http://') || p.startsWith('https://')) {
         cleanPath = new URL(p).pathname
       }
-    } catch {}
+    } catch { }
 
     if (!cleanPath.startsWith(`/api/media/sample-products/${safeUserId}-`)) {
       throw new HTTPException(400, { message: 'Berkas foto contoh produk tidak valid atau bukan milik akun Anda.' })
     }
     const cleanFileName = cleanPath.replace('/api/media/sample-products/', '')
     const targetKey = `sample-products/${cleanFileName}`
-    const mediaRecord = await c.env.DB.prepare(
+    const mediaRecord = await getMediaDb(c.env).prepare(
       'SELECT id FROM media WHERE r2_key = ? AND (uploaded_by = ? OR uploaded_by IS NULL)'
     ).bind(targetKey, user.id).first()
     if (!mediaRecord) {
@@ -863,7 +951,8 @@ users.post('/me/register-seller', rateLimit(5, 60, 'register_seller'), zValidato
 
   // Validasi kategori utama resmi yang telah diatur oleh admin (seller tidak bisa membuat kategori sendiri)
   if (primary_niche) {
-    const validCat = await c.env.DB.prepare(
+    const dbProducts = c.env.DB_PRODUCTS || c.env.DB
+    const validCat = await dbProducts.prepare(
       "SELECT id FROM categories WHERE name = ? AND (type = 'product' OR type IS NULL)"
     ).bind(primary_niche).first()
     if (!validCat) {
@@ -909,6 +998,13 @@ users.post('/me/register-seller', rateLimit(5, 60, 'register_seller'), zValidato
     user.id
   ).run()
 
+  if (c.env.DB_POSTS && name) {
+    c.executionCtx.waitUntil(
+      c.env.DB_POSTS.prepare('UPDATE posts SET author_name = ? WHERE author_id = ?')
+        .bind(name, user.id).run().catch(() => {})
+    )
+  }
+
   // Role 'role-seller' akan disematkan secara resmi oleh super admin saat pengajuan disetujui (PUT /api/users/sellers/:id/approve)
 
   return c.json({
@@ -939,7 +1035,7 @@ users.put('/me/password', rateLimit(5, 3600, 'update_pw'), zValidator('json', up
 
   // Hapus semua refresh token KECUALI token milik sesi saat ini agar tidak ter-logout
   const currentToken = getCookie(c, 'refresh_token')
-  
+
   if (currentToken) {
     const hashedCurrent = await hashToken(currentToken)
     await c.env.DB.prepare('DELETE FROM refresh_tokens WHERE user_id = ? AND token != ?').bind(user.id, hashedCurrent).run()
@@ -1001,7 +1097,7 @@ users.post('/me/avatar', rateLimit(5, 60, 'avatar_upload'), async (c) => {
     if (match && match[1]) {
       const oldKey = `avatars/${match[1]}`
       await c.env.R2.delete(oldKey).catch(() => console.error('Gagal menghapus avatar lama dari R2', oldKey))
-      await c.env.DB.prepare('DELETE FROM media WHERE r2_key = ?').bind(oldKey).run()
+      await getMediaDb(c.env).prepare('DELETE FROM media WHERE r2_key = ?').bind(oldKey).run()
     }
   }
 
@@ -1013,10 +1109,10 @@ users.post('/me/avatar', rateLimit(5, 60, 'avatar_upload'), async (c) => {
   // 6. Update Database
   const newAvatarUrl = `/api/media/avatars/${fileName}`
   const mediaId = crypto.randomUUID()
-  
-  await c.env.DB.prepare('INSERT INTO media (id, r2_key, file_name, mime_type, size_bytes, uploaded_by) VALUES (?, ?, ?, ?, ?, ?)')
+
+  await getMediaDb(c.env).prepare('INSERT INTO media (id, r2_key, file_name, mime_type, size_bytes, uploaded_by) VALUES (?, ?, ?, ?, ?, ?)')
     .bind(mediaId, objectPath, fileName, detectedContentType, file.size, user.id === 'super_admin' ? null : user.id).run()
-  
+
   const updateResult = await c.env.DB.prepare('UPDATE users SET avatar_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(newAvatarUrl, user.id).run()
 
   // FIX Bug #2: Jika super_admin belum ada record di tabel users, INSERT baru
@@ -1033,6 +1129,13 @@ users.post('/me/avatar', rateLimit(5, 60, 'avatar_upload'), async (c) => {
       newAvatarUrl,
       safePasswordHash
     ).run()
+  }
+
+  if (c.env.DB_POSTS) {
+    c.executionCtx.waitUntil(
+      c.env.DB_POSTS.prepare('UPDATE posts SET author_avatar_url = ? WHERE author_id = ?')
+        .bind(newAvatarUrl, user.id).run().catch(() => {})
+    )
   }
 
   invalidateAuthorCache(c.env, c.executionCtx, user.id)
@@ -1084,7 +1187,7 @@ users.post('/me/cover', rateLimit(5, 60, 'cover_upload'), async (c) => {
     if (match && match[1]) {
       const oldKey = `covers/${match[1]}`
       await c.env.R2.delete(oldKey).catch(() => console.error('Gagal menghapus cover lama dari R2', oldKey))
-      await c.env.DB.prepare('DELETE FROM media WHERE r2_key = ?').bind(oldKey).run()
+      await getMediaDb(c.env).prepare('DELETE FROM media WHERE r2_key = ?').bind(oldKey).run()
     }
   }
 
@@ -1093,8 +1196,8 @@ users.post('/me/cover', rateLimit(5, 60, 'cover_upload'), async (c) => {
     httpMetadata: { contentType: detectedContentType }
   })
 
-  // 3. Catat di tabel media
-  await c.env.DB.prepare('INSERT INTO media (id, r2_key, file_name, mime_type, size_bytes, uploaded_by) VALUES (?, ?, ?, ?, ?, ?)')
+  // 3. Catat di tabel media (DB_MEDIA)
+  await getMediaDb(c.env).prepare('INSERT INTO media (id, r2_key, file_name, mime_type, size_bytes, uploaded_by) VALUES (?, ?, ?, ?, ?, ?)')
     .bind(crypto.randomUUID(), objectPath, fileName, detectedContentType, file.size, user.id === 'super_admin' ? null : user.id).run()
 
   // 4. Update langsung kolom users.cover_url di D1
@@ -1139,7 +1242,7 @@ users.post('/me/sample-photos', rateLimit(30, 60, 'sample_photos_upload'), async
   // 3. Cek kuota maksimal 5 foto yang aktif diunggah oleh user
   const safeUserId = String(user.id).replace(/[^A-Za-z0-9_-]/g, '')
   // Gunakan instr untuk pencocokan prefix key tanpa terkena limit 50-byte D1 SQLite LIKE pattern
-  const existingMedia = await c.env.DB.prepare(`
+  const existingMedia = await getMediaDb(c.env).prepare(`
     SELECT id, r2_key FROM media 
     WHERE (uploaded_by = ? OR (uploaded_by IS NULL AND instr(r2_key, ?) = 1)) AND r2_key LIKE 'sample-products/%'
     ORDER BY created_at ASC
@@ -1155,7 +1258,7 @@ users.post('/me/sample-photos', rateLimit(30, 60, 'sample_photos_upload'), async
       try {
         const parsed = JSON.parse(dbUser.seller_sample_photos)
         if (Array.isArray(parsed)) activeUrls = parsed
-      } catch {}
+      } catch { }
     }
 
     const orphaned = (existingMedia.results || []).filter(m => {
@@ -1166,8 +1269,8 @@ users.post('/me/sample-photos', rateLimit(30, 60, 'sample_photos_upload'), async
     if (orphaned.length > 0) {
       // Hapus orphaned upload tertua agar slot foto tersedia dan pendaftar tidak terkunci
       const toDelete = orphaned[0]
-      await c.env.R2.delete(toDelete.r2_key).catch(() => {})
-      await c.env.DB.prepare('DELETE FROM media WHERE id = ?').bind(toDelete.id).run()
+      await c.env.R2.delete(toDelete.r2_key).catch(() => { })
+      await getMediaDb(c.env).prepare('DELETE FROM media WHERE id = ?').bind(toDelete.id).run()
     } else {
       throw new HTTPException(400, { message: 'Batas maksimal 5 contoh foto produk telah tercapai. Hapus foto lama untuk mengunggah yang baru.' })
     }
@@ -1185,7 +1288,7 @@ users.post('/me/sample-photos', rateLimit(30, 60, 'sample_photos_upload'), async
     httpMetadata: { contentType: detectedContentType }
   })
 
-  await c.env.DB.prepare('INSERT INTO media (id, r2_key, file_name, mime_type, size_bytes, uploaded_by) VALUES (?, ?, ?, ?, ?, ?)')
+  await getMediaDb(c.env).prepare('INSERT INTO media (id, r2_key, file_name, mime_type, size_bytes, uploaded_by) VALUES (?, ?, ?, ?, ?, ?)')
     .bind(crypto.randomUUID(), objectPath, fileName, detectedContentType, file.size, user.id === 'super_admin' ? null : user.id).run()
 
   const photoUrl = `/api/media/sample-products/${fileName}`
@@ -1215,7 +1318,7 @@ users.delete('/me/sample-photos/:fileName', rateLimit(20, 60, 'sample_photos_del
   const objectPath = `sample-products/${safeKey}`
   await c.env.R2.delete(objectPath).catch(() => console.error('Gagal menghapus foto sampel dari R2:', objectPath))
 
-  await c.env.DB.prepare('DELETE FROM media WHERE r2_key = ? AND (uploaded_by = ? OR (uploaded_by IS NULL AND ? = \'super_admin\'))')
+  await getMediaDb(c.env).prepare('DELETE FROM media WHERE r2_key = ? AND (uploaded_by = ? OR (uploaded_by IS NULL AND ? = \'super_admin\'))')
     .bind(objectPath, user.id, user.id).run()
 
   // Update daftar foto di database jika sudah tersimpan
@@ -1229,7 +1332,7 @@ users.delete('/me/sample-photos/:fileName', rateLimit(20, 60, 'sample_photos_del
         const newJson = updatedList.length > 0 ? JSON.stringify(updatedList) : null
         await c.env.DB.prepare('UPDATE users SET seller_sample_photos = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').bind(newJson, user.id).run()
       }
-    } catch {}
+    } catch { }
   }
 
   return c.json({ message: 'Foto contoh produk berhasil dihapus.' })
@@ -1247,7 +1350,7 @@ const sectionBlockSchema = z.enum([
 ])
 
 export const storeAppearanceSchema = z.object({
-  preset: z.enum(['emerald-scholar', 'academic-navy', 'warm-terracotta', 'minimal-slate', 'pastel-mint', 'custom']).default('emerald-scholar'),
+  preset: z.enum(['emerald-scholar', 'academic-navy', 'warm-terracotta', 'minimal-slate', 'pastel-mint', 'scandi-minimalist', 'scandi-botanical', 'custom']).default('emerald-scholar'),
   background: z.object({
     type: z.enum(['color', 'gradient', 'image']).default('gradient'),
     value: z.string().max(250).refine(v => {
@@ -1259,7 +1362,7 @@ export const storeAppearanceSchema = z.object({
       return true
     }, 'Nilai latar belakang tidak valid atau mengandung karakter yang dilarang.').default('#f5f5f4'),
     imageUrl: z.union([
-      z.string().regex(/^(https?:\/\/[^/]+)?\/api\/media\/store-backgrounds\/bg-[A-Za-z0-9_-]+-[0-9]+\.(jpg|jpeg|png|webp)$/, 'URL gambar latar belakang tidak valid.'),
+      z.string().regex(/^(https?:\/\/[^/]+)?(\/api\/media\/store-backgrounds\/bg-[A-Za-z0-9_-]+-[0-9]+\.(jpg|jpeg|png|webp)|\/background-appearance\/[A-Za-z0-9_.-]+\.webp)$/, 'URL gambar latar belakang tidak valid.'),
       z.literal('')
     ]).nullable().optional()
   }).refine(bg => {
@@ -1402,9 +1505,9 @@ export const storeAppearanceSchema = z.object({
       question: z.string().max(200, 'Pertanyaan maksimal 200 karakter').transform(cleanText),
       answer: z.string().max(800, 'Jawaban maksimal 800 karakter').transform(cleanText)
     }))
-    .transform(items => items.filter(i => i.question.trim().length > 0 && i.answer.trim().length > 0))
-    .refine(items => items.length <= 10, 'Maksimal 10 pertanyaan FAQ')
-    .default([])
+      .transform(items => items.filter(i => i.question.trim().length > 0 && i.answer.trim().length > 0))
+      .refine(items => items.length <= 10, 'Maksimal 10 pertanyaan FAQ')
+      .default([])
   }).default({
     enabled: false,
     title: 'Pertanyaan yang Sering Diajukan (FAQ)',
@@ -1429,7 +1532,7 @@ users.get('/me/appearance', rateLimit(120, 60, 'get_appearance'), async (c) => {
     try {
       const parsed = typeof dbUser.store_appearance === 'string' ? JSON.parse(dbUser.store_appearance as string) : dbUser.store_appearance
       appearance = mergeStoreAppearance(parsed)
-    } catch {}
+    } catch { }
   }
 
   return c.json({ success: true, data: appearance })
@@ -1453,7 +1556,8 @@ users.put('/me/appearance', rateLimit(30, 60, 'update_appearance'), zValidator('
 
   // Verifikasi Produk Unggulan: Pastikan produk yang disorot adalah produk terpublikasi milik user sendiri
   if (payload.featuredProduct?.enabled && payload.featuredProduct?.productId) {
-    const featuredProd = await c.env.DB.prepare(
+    const dbProducts = c.env.DB_PRODUCTS || c.env.DB
+    const featuredProd = await dbProducts.prepare(
       'SELECT id FROM products WHERE id = ? AND author_id = ? AND status = "published"'
     ).bind(payload.featuredProduct.productId, user.id).first()
 
@@ -1467,10 +1571,12 @@ users.put('/me/appearance', rateLimit(30, 60, 'update_appearance'), zValidator('
   const safeUserId = String(user.id).replace(/[^A-Za-z0-9_-]/g, '')
 
   // Verifikasi IDOR: Cegah pengguna menetapkan gambar latar belakang milik pengguna lain
+  // Izinkan aset preset wallpaper bawaan (/background-appearance/*.webp) selain file upload milik user sendiri
   if (payload.background?.imageUrl) {
     const cleanUrl = payload.background.imageUrl.replace(/^https?:\/\/[^/]+/, '')
+    const isPresetWallpaper = /^\/background-appearance\/[A-Za-z0-9_.-]+\.webp$/.test(cleanUrl) && !cleanUrl.includes('..')
     const expectedPrefix = `/api/media/store-backgrounds/bg-${safeUserId}-`
-    if (!cleanUrl.startsWith(expectedPrefix)) {
+    if (!isPresetWallpaper && !cleanUrl.startsWith(expectedPrefix)) {
       throw new HTTPException(403, { message: 'Berkas gambar latar belakang yang dipilih bukan milik akun Anda.' })
     }
     // Simpan dalam format path relatif kanonikal agar konsisten di DB
@@ -1484,10 +1590,9 @@ users.put('/me/appearance', rateLimit(30, 60, 'update_appearance'), zValidator('
     try {
       const oldParsed = JSON.parse(dbUser.store_appearance as string)
       oldImageUrl = oldParsed?.background?.imageUrl || null
-    } catch {}
+    } catch { }
   }
 
-  const batchStatements: any[] = []
   const newImageUrl = payload.background?.imageUrl || null
   const oldMatch = oldImageUrl ? oldImageUrl.match(/\/api\/media\/store-backgrounds\/(bg-[A-Za-z0-9_-]+-[0-9]+\.(jpg|jpeg|png|webp))$/i) : null
   const newMatch = newImageUrl ? newImageUrl.match(/\/api\/media\/store-backgrounds\/(bg-[A-Za-z0-9_-]+-[0-9]+\.(jpg|jpeg|png|webp))$/i) : null
@@ -1495,20 +1600,15 @@ users.put('/me/appearance', rateLimit(30, 60, 'update_appearance'), zValidator('
   if (oldMatch && (!newMatch || oldMatch[1] !== newMatch[1])) {
     if (oldMatch[1].startsWith(`bg-${safeUserId}-`)) {
       const oldKey = `store-backgrounds/${oldMatch[1]}`
-      await c.env.R2.delete(oldKey).catch(() => {})
-      batchStatements.push(
-        c.env.DB.prepare('DELETE FROM media WHERE r2_key = ? AND (uploaded_by = ? OR uploaded_by IS NULL)').bind(oldKey, user.id)
-      )
+      await c.env.R2.delete(oldKey).catch(() => { })
+      await getMediaDb(c.env).prepare('DELETE FROM media WHERE r2_key = ? AND (uploaded_by = ? OR uploaded_by IS NULL)')
+        .bind(oldKey, user.id).run().catch(() => { })
     }
   }
 
   const jsonStr = JSON.stringify(payload)
-  batchStatements.push(
-    c.env.DB.prepare('UPDATE users SET store_appearance = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-      .bind(jsonStr, user.id)
-  )
-
-  await c.env.DB.batch(batchStatements)
+  await c.env.DB.prepare('UPDATE users SET store_appearance = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+    .bind(jsonStr, user.id).run()
 
   invalidateAuthorCache(c.env, c.executionCtx, user.id, dbUser.store_slug)
 
@@ -1579,11 +1679,12 @@ users.post('/me/appearance/background', rateLimit(15, 60, 'appearance_bg_upload'
           oldKeysToDelete.push(`store-backgrounds/${match[1]}`)
         }
       }
-    } catch {}
+    } catch { }
   }
 
+  const dbMedia = getMediaDb(c.env)
   if (user.id !== 'super_admin') {
-    const oldMedia = await c.env.DB.prepare(
+    const oldMedia = await dbMedia.prepare(
       "SELECT r2_key FROM media WHERE uploaded_by = ? AND r2_key LIKE 'store-backgrounds/%'"
     ).bind(user.id).all<{ r2_key: string }>()
 
@@ -1597,8 +1698,8 @@ users.post('/me/appearance/background', rateLimit(15, 60, 'appearance_bg_upload'
   }
 
   for (const key of oldKeysToDelete) {
-    await c.env.R2.delete(key).catch(() => {})
-    await c.env.DB.prepare('DELETE FROM media WHERE r2_key = ?').bind(key).run().catch(() => {})
+    await c.env.R2.delete(key).catch(() => { })
+    await dbMedia.prepare('DELETE FROM media WHERE r2_key = ?').bind(key).run().catch(() => { })
   }
 
   // Upload ke R2
@@ -1633,17 +1734,17 @@ users.post('/me/appearance/background', rateLimit(15, 60, 'appearance_bg_upload'
           }
         })
       }
-    } catch {}
+    } catch { }
   }
 
-  // Operasi Database Atomik: Catat di tabel media & update users appearance dalam 1 transaksi D1 batch
-  const mediaStmt = c.env.DB.prepare('INSERT INTO media (id, r2_key, file_name, mime_type, size_bytes, uploaded_by) VALUES (?, ?, ?, ?, ?, ?)')
+  // Catat di tabel media (DB_MEDIA) & update users appearance (DB)
+  await dbMedia.prepare('INSERT INTO media (id, r2_key, file_name, mime_type, size_bytes, uploaded_by) VALUES (?, ?, ?, ?, ?, ?)')
     .bind(crypto.randomUUID(), objectPath, fileName, detectedContentType, file.size, user.id === 'super_admin' ? null : user.id)
+    .run()
 
-  const appearanceStmt = c.env.DB.prepare('UPDATE users SET store_appearance = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+  await c.env.DB.prepare('UPDATE users SET store_appearance = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
     .bind(JSON.stringify(updatedAppearance), user.id)
-
-  await c.env.DB.batch([mediaStmt, appearanceStmt])
+    .run()
 
   invalidateAuthorCache(c.env, c.executionCtx, user.id, dbUser.store_slug)
 
@@ -1684,11 +1785,12 @@ users.delete('/me/appearance/background', rateLimit(20, 60, 'appearance_bg_delet
           oldKeysToDelete.push(`store-backgrounds/${match[1]}`)
         }
       }
-    } catch {}
+    } catch { }
   }
 
+  const dbMedia = getMediaDb(c.env)
   if (user.id !== 'super_admin') {
-    const oldMedia = await c.env.DB.prepare(
+    const oldMedia = await dbMedia.prepare(
       "SELECT r2_key FROM media WHERE uploaded_by = ? AND r2_key LIKE 'store-backgrounds/%'"
     ).bind(user.id).all<{ r2_key: string }>()
 
@@ -1701,10 +1803,9 @@ users.delete('/me/appearance/background', rateLimit(20, 60, 'appearance_bg_delet
     }
   }
 
-  const batchStatements: any[] = []
   for (const key of oldKeysToDelete) {
-    await c.env.R2.delete(key).catch(() => {})
-    batchStatements.push(c.env.DB.prepare('DELETE FROM media WHERE r2_key = ?').bind(key))
+    await c.env.R2.delete(key).catch(() => { })
+    await dbMedia.prepare('DELETE FROM media WHERE r2_key = ?').bind(key).run().catch(() => { })
   }
 
   let updatedAppearance = {
@@ -1731,15 +1832,12 @@ users.delete('/me/appearance/background', rateLimit(20, 60, 'appearance_bg_delet
           background: bg
         })
       }
-    } catch {}
+    } catch { }
   }
 
-  batchStatements.push(
-    c.env.DB.prepare('UPDATE users SET store_appearance = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-      .bind(JSON.stringify(updatedAppearance), user.id)
-  )
-
-  await c.env.DB.batch(batchStatements)
+  await c.env.DB.prepare('UPDATE users SET store_appearance = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+    .bind(JSON.stringify(updatedAppearance), user.id)
+    .run()
 
   invalidateAuthorCache(c.env, c.executionCtx, user.id, dbUser.store_slug)
 
@@ -1770,7 +1868,7 @@ users.post('/', rateLimit(10, 60, 'create_user'), zValidator('json', createUserS
   }
 
   const exists = await c.env.DB.prepare('SELECT id, name FROM users WHERE email = ?').bind(email).first()
-  
+
   let userId = ''
   let userName = name
 
@@ -1807,7 +1905,7 @@ users.post('/', rateLimit(10, 60, 'create_user'), zValidator('json', createUserS
   // Buat token setup password (agar user bisa set password sendiri)
   const setupToken = crypto.randomUUID()
   const hashedSetupToken = await hashToken(setupToken)
-  
+
   // Hapus token reset sebelumnya agar tidak duplikat/menumpuk
   await c.env.DB.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(userId).run()
 
@@ -1864,7 +1962,12 @@ users.get('/', rateLimit(500, 60, 'public_users_list'), async (c) => {
   const { limit, offset } = getPagination(c, 50, 100)
 
   const list = await c.env.DB.prepare(`
-    SELECT u.id, u.email, u.name, u.avatar_url, u.phone_number, u.is_active, u.created_at, GROUP_CONCAT(r.name, ', ') as role
+    SELECT u.id, u.email, u.name, u.avatar_url, u.phone_number, u.is_active, u.created_at,
+           GROUP_CONCAT(r.name, ', ') as role,
+           COALESCE(u.mcp_blacklisted, 0) as mcp_blacklisted,
+           u.mcp_blacklisted_at,
+           u.mcp_blacklist_reason,
+           (SELECT COUNT(*) FROM api_keys ak WHERE ak.user_id = u.id AND ak.is_active = 1 AND ak.expires_at > CURRENT_TIMESTAMP AND ak.key_prefix NOT LIKE 'ag_refresh_%') as mcp_active_keys_count
     FROM users u
     LEFT JOIN user_roles ur ON u.id = ur.user_id
     LEFT JOIN roles r ON ur.role_id = r.id
@@ -1872,7 +1975,7 @@ users.get('/', rateLimit(500, 60, 'public_users_list'), async (c) => {
     ORDER BY u.created_at DESC 
     LIMIT ? OFFSET ?
   `).bind(limit, offset).all()
-  
+
   return c.json({ data: list.results, limit, offset })
 })
 
@@ -1900,7 +2003,9 @@ users.put('/:id/reset-password', rateLimit(30, 60, 'reset_password'), zValidator
 
   await c.env.DB.batch([
     c.env.DB.prepare('DELETE FROM refresh_tokens WHERE user_id = ?').bind(targetId),
-    c.env.DB.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(targetId)
+    c.env.DB.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(targetId),
+    c.env.DB.prepare('DELETE FROM api_keys WHERE user_id = ?').bind(targetId),
+    c.env.DB.prepare('DELETE FROM mcp_oauth_sessions WHERE user_id = ?').bind(targetId)
   ])
 
   return c.json({ message: 'Password user berhasil direset.' })
@@ -1943,11 +2048,11 @@ users.put('/:id/role', rateLimit(30, 60, 'assign_role'), zValidator('json', assi
   // Validasi semua role yang di-assign benar-benar ada di database
   const placeholders = finalRoleIds.map(() => '?').join(',')
   const roleExistsQuery = await c.env.DB.prepare(`SELECT id, name FROM roles WHERE id IN (${placeholders})`).bind(...finalRoleIds).all()
-  
+
   if (roleExistsQuery.results.length !== finalRoleIds.length) {
     throw new HTTPException(400, { message: 'Satu atau lebih Role tidak ditemukan.' })
   }
-  
+
   const hasSuperAdmin = roleExistsQuery.results.some((r: any) => r.name === 'Super Admin')
   if (hasSuperAdmin) {
     throw new HTTPException(403, { message: 'Role Super Admin hanya boleh dimiliki oleh 1 akun sistem utama.' })
@@ -2002,19 +2107,20 @@ users.put('/:id/status', rateLimit(30, 60, 'update_status'), zValidator('json', 
 
   // Jika di-nonaktifkan:
   if (!is_active) {
-    // 1. Cabut semua refresh token agar user langsung ter-logout
+    // 1. Cabut semua refresh token & sesi MCP agar user langsung ter-logout di web maupun asisten AI
     batchStmts.push(c.env.DB.prepare('DELETE FROM refresh_tokens WHERE user_id = ?').bind(targetId))
+    batchStmts.push(c.env.DB.prepare('DELETE FROM api_keys WHERE user_id = ?').bind(targetId))
+    batchStmts.push(c.env.DB.prepare('DELETE FROM mcp_oauth_sessions WHERE user_id = ?').bind(targetId))
 
     // 2. Nonaktifkan seluruh produk milik user/seller ini (ubah status ke 'archived')
     // CATATAN PENTING: Berkas di R2 TIDAK BOLEH DIHAPUS agar pembeli yang telah membeli sebelumnya tetap dapat mengunduh
-    batchStmts.push(
-      c.env.DB.prepare(`
-        UPDATE products 
-        SET status = 'archived', 
-            updated_at = CURRENT_TIMESTAMP 
-        WHERE author_id = ? AND status IN ('published', 'pending_review')
-      `).bind(targetId)
-    )
+    const dbProducts = c.env.DB_PRODUCTS || c.env.DB
+    await dbProducts.prepare(`
+      UPDATE products 
+      SET status = 'archived', 
+          updated_at = CURRENT_TIMESTAMP 
+      WHERE author_id = ? AND status IN ('published', 'pending_review')
+    `).bind(targetId).run()
 
     // 3. Jika user adalah seller yang disetujui, bekukan status sellernya
     if (targetUser.seller_status === 'approved') {
@@ -2032,15 +2138,170 @@ users.put('/:id/status', rateLimit(30, 60, 'update_status'), zValidator('json', 
   await c.env.DB.batch(batchStmts)
 
   if (!is_active) {
-    c.executionCtx.waitUntil(invalidateProductCaches(c.env.KV))
+    c.executionCtx.waitUntil((async () => {
+      await invalidateProductCaches(c.env.KV).catch(() => { })
+      await c.env.KV.delete(`valid_seller:${targetId}`).catch(() => { })
+    })())
   }
 
-  return c.json({ 
-    message: is_active 
-      ? 'User berhasil diaktifkan.' 
-      : 'User berhasil dinonaktifkan. Semua produk seller telah dinonaktifkan dari etalase Hub (file di R2 tetap aman untuk pembeli).' 
+  return c.json({
+    message: is_active
+      ? 'User berhasil diaktifkan.'
+      : 'User berhasil dinonaktifkan. Semua produk seller telah dinonaktifkan dari etalase Hub (file di R2 tetap aman untuk pembeli).'
   })
 })
+
+const updateMcpBlacklistSchema = z.object({
+  blacklisted: z.boolean(),
+  reason: z
+    .string()
+    .max(300, 'Alasan pemblokiran maksimal 300 karakter.')
+    .optional()
+    .nullable()
+    .transform((v) => (v ? cleanText(v.trim()) : null))
+})
+
+users.put(
+  '/:id/mcp-blacklist',
+  rateLimit(30, 60, 'update_mcp_blacklist'),
+  zValidator('json', updateMcpBlacklistSchema),
+  async (c) => {
+    const user = c.get('user')
+    if (user.role !== 'super_admin') {
+      throw new HTTPException(403, {
+        message: 'Hanya Super Admin yang berwenang mengelola daftar hitam (blacklist) akses MCP.'
+      })
+    }
+
+    const targetId = c.req.param('id')
+    if (targetId === 'super_admin' || targetId === user.id) {
+      throw new HTTPException(403, {
+        message: 'Akun Super Admin sistem tidak dapat diubah status daftar hitamnya.'
+      })
+    }
+
+    const { blacklisted, reason } = c.req.valid('json')
+
+    const targetUser = await c.env.DB.prepare(
+      'SELECT id, email, name, hub_account_id, COALESCE(mcp_blacklisted, 0) as mcp_blacklisted FROM users WHERE id = ?'
+    )
+      .bind(targetId)
+      .first<{
+        id: string
+        email: string
+        name: string | null
+        hub_account_id: string | null
+        mcp_blacklisted: number
+      }>()
+
+    if (!targetUser) {
+      throw new HTTPException(404, { message: 'Pengguna tidak ditemukan.' })
+    }
+
+    // Cari seluruh user_id yang memiliki email atau hub_account_id sama (mencegah celah duplikasi akun/ganti email)
+    const relatedRows = await c.env.DB.prepare(
+      `SELECT id FROM users
+       WHERE id = ?
+          OR LOWER(email) = LOWER(?)
+          OR (? IS NOT NULL AND ? != '' AND hub_account_id = ?)`
+    )
+      .bind(
+        targetId,
+        targetUser.email,
+        targetUser.hub_account_id,
+        targetUser.hub_account_id,
+        targetUser.hub_account_id
+      )
+      .all<{ id: string }>()
+
+    const affectedIds = Array.from(
+      new Set([targetId, ...(relatedRows.results || []).map((r) => r.id)])
+    )
+
+    if (blacklisted) {
+      const finalReason =
+        reason && reason.length > 0
+          ? reason
+          : 'Akses MCP dinonaktifkan oleh Super Admin.'
+
+      const stmts = [
+        ...affectedIds.map((uid) =>
+          c.env.DB.prepare(
+            `UPDATE users
+             SET mcp_blacklisted = 1,
+                 mcp_blacklisted_at = CURRENT_TIMESTAMP,
+                 mcp_blacklist_reason = ?,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`
+          ).bind(finalReason, uid)
+        ),
+        ...affectedIds.flatMap((uid) => [
+          c.env.DB.prepare('DELETE FROM api_keys WHERE user_id = ?').bind(uid),
+          c.env.DB.prepare('DELETE FROM mcp_oauth_sessions WHERE user_id = ?').bind(uid)
+        ])
+      ]
+
+      await c.env.DB.batch(stmts)
+
+      c.executionCtx.waitUntil(
+        recordAdminAuditLog(c.env, {
+          actorId: user.id,
+          action: 'MCP_USER_BLACKLISTED',
+          targetType: 'user',
+          targetId,
+          metadata: {
+            email: targetUser.email,
+            name: targetUser.name,
+            reason: finalReason,
+            affectedUserIds: affectedIds,
+            revokedAllMcpTokensAndOAuthSessions: true
+          }
+        })
+      )
+
+      return c.json({
+        success: true,
+        mcp_blacklisted: 1,
+        mcp_blacklist_reason: finalReason,
+        message: `Akses MCP untuk ${targetUser.email} berhasil diblokir (daftar hitam). Seluruh token aktif dan sesi asisten AI pengguna telah dicabut seketika.`
+      })
+    } else {
+      await c.env.DB.batch(
+        affectedIds.map((uid) =>
+          c.env.DB.prepare(
+            `UPDATE users
+             SET mcp_blacklisted = 0,
+                 mcp_blacklisted_at = NULL,
+                 mcp_blacklist_reason = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`
+          ).bind(uid)
+        )
+      )
+
+      c.executionCtx.waitUntil(
+        recordAdminAuditLog(c.env, {
+          actorId: user.id,
+          action: 'MCP_USER_UNBLACKLISTED',
+          targetType: 'user',
+          targetId,
+          metadata: {
+            email: targetUser.email,
+            name: targetUser.name,
+            affectedUserIds: affectedIds
+          }
+        })
+      )
+
+      return c.json({
+        success: true,
+        mcp_blacklisted: 0,
+        mcp_blacklist_reason: null,
+        message: `Akses MCP untuk ${targetUser.email} telah dipulihkan kembali.`
+      })
+    }
+  }
+)
 
 users.delete('/:id', rateLimit(30, 60, 'delete_user'), async (c) => {
   const user = c.get('user')
@@ -2057,39 +2318,83 @@ users.delete('/:id', rateLimit(30, 60, 'delete_user'), async (c) => {
     throw new HTTPException(404, { message: 'User tidak ditemukan.' })
   }
 
+  // PROTEKSI INTEGRITAS PEMBUKUAN KEUANGAN (Pengganti ON DELETE RESTRICT lintas DB):
+  // Jika user pernah memiliki riwayat transaksi penjualan, penarikan dana, atau komplain di DB_TRANSACTIONS, tolak penghapusan permanen
+  const dbTransactions = c.env.DB_TRANSACTIONS || c.env.DB
+  const [txCheck, wdCheck, cmpCheck] = await Promise.all([
+    dbTransactions.prepare('SELECT 1 FROM sale_transactions WHERE seller_id = ? LIMIT 1').bind(targetId).first().catch(() => null),
+    dbTransactions.prepare('SELECT 1 FROM withdrawal_requests WHERE seller_id = ? LIMIT 1').bind(targetId).first().catch(() => null),
+    dbTransactions.prepare('SELECT 1 FROM order_complaints WHERE seller_id = ? LIMIT 1').bind(targetId).first().catch(() => null)
+  ])
+  if (txCheck || wdCheck || cmpCheck) {
+    throw new HTTPException(400, {
+      message: 'Akun mitra ini telah memiliki riwayat transaksi penjualan atau pencairan dana di buku besar keuangan. Demi integritas audit keuangan, akun tidak dapat dihapus permanen. Silakan nonaktifkan (suspend) akun ini.'
+    })
+  }
+
+  const dbMedia = getMediaDb(c.env)
   if (dbUser.avatar_url) {
     const oldUrl = dbUser.avatar_url as string
     const match = oldUrl.match(/\/api\/media\/avatars\/(.+)$/)
     if (match && match[1]) {
       const oldKey = `avatars/${match[1]}`
       await c.env.R2.delete(oldKey).catch(() => console.error('Gagal menghapus avatar dari R2 saat delete user', oldKey))
-      await c.env.DB.prepare('DELETE FROM media WHERE r2_key = ?').bind(oldKey).run()
+      await dbMedia.prepare('DELETE FROM media WHERE r2_key = ?').bind(oldKey).run()
     }
   }
+  await dbMedia.prepare('UPDATE media SET uploaded_by = NULL WHERE uploaded_by = ?').bind(targetId).run().catch(() => {})
 
-  // Nonaktifkan produk milik user (set status = 'archived') sebelum user dihapus
+  // Nonaktifkan produk milik user (set status = 'archived'), bersihkan ulasan, dan netralkan changed_by di DB_PRODUCTS sebelum user dihapus
   // Berkas R2 produk TIDAK dihapus agar pembeli terdahulu tetap dapat mengunduh berkasnya
-  await c.env.DB.prepare(`
-    UPDATE products 
-    SET status = 'archived', 
-        updated_at = CURRENT_TIMESTAMP 
-    WHERE author_id = ? AND status IN ('published', 'pending_review')
-  `).bind(targetId).run()
+  const dbProducts = c.env.DB_PRODUCTS || c.env.DB
+  await dbProducts.batch([
+    dbProducts.prepare(`
+      UPDATE products 
+      SET status = 'archived', 
+          author_id = NULL,
+          updated_at = CURRENT_TIMESTAMP 
+      WHERE author_id = ?
+    `).bind(targetId),
+    dbProducts.prepare('DELETE FROM product_reviews WHERE user_id = ?').bind(targetId),
+    dbProducts.prepare('UPDATE product_price_history SET changed_by = NULL WHERE changed_by = ?').bind(targetId)
+  ])
+
+  // Bersihkan kebijakan komisi khusus & netralkan referensi admin di DB_TRANSACTIONS
+  await dbTransactions.batch([
+    dbTransactions.prepare('DELETE FROM seller_fee_overrides WHERE seller_id = ?').bind(targetId),
+    dbTransactions.prepare('UPDATE seller_fee_overrides SET set_by = NULL WHERE set_by = ?').bind(targetId),
+    dbTransactions.prepare('UPDATE admin_fee_config SET set_by = NULL WHERE set_by = ?').bind(targetId),
+    dbTransactions.prepare('UPDATE withdrawal_requests SET processed_by = NULL WHERE processed_by = ?').bind(targetId),
+    dbTransactions.prepare('UPDATE order_complaints SET resolved_by = NULL WHERE resolved_by = ?').bind(targetId)
+  ]).catch(() => {})
+
+  if (c.env.DB_POSTS) {
+    await c.env.DB_POSTS.prepare('UPDATE posts SET author_id = NULL, author_avatar_url = NULL WHERE author_id = ?')
+      .bind(targetId)
+      .run()
+      .catch(() => {})
+  }
 
   // Hapus user (akan cascade ke refresh_tokens, user_roles, password_resets)
   await c.env.DB.prepare('DELETE FROM users WHERE id = ?').bind(targetId).run()
 
-  c.executionCtx.waitUntil(invalidateProductCaches(c.env.KV))
+  c.executionCtx.waitUntil((async () => {
+    await invalidateProductCaches(c.env.KV).catch(() => { })
+    if (c.env.DB_ANALYTICS) {
+      await c.env.DB_ANALYTICS.prepare('DELETE FROM store_daily_analytics WHERE seller_id = ?').bind(targetId).run().catch(() => { })
+    }
+    await c.env.KV.delete(`valid_seller:${targetId}`).catch(() => { })
+  })())
 
   return c.json({ message: 'User berhasil dihapus secara permanen. Produk telah diarsipkan dan berkas R2 aman untuk pembeli.' })
 })
 
-// --- MANAJEMEN & PERSETUJUAN SELLER (SUPER ADMIN) ---
+// --- MANAJEMEN & PERSETUJUAN SELLER (SUPER ADMIN & MANAGER KEMITRAAN & PRODUK) ---
 
 // 1. Ambil pendaftar seller yang statusnya 'pending'
 users.get('/sellers/pending', rateLimit(60, 60, 'sellers_pending'), async (c) => {
   const user = c.get('user')
-  if (user.role !== 'super_admin') throw new HTTPException(403, { message: 'Akses ditolak.' })
+  if (!isPartnershipOrProductManager(user)) throw new HTTPException(403, { message: 'Akses ditolak. Fitur persetujuan seller hanya untuk Administrator dan Manager Kemitraan & Produk.' })
 
   const list = await c.env.DB.prepare(`
     SELECT u.id, u.email, u.name, u.avatar_url, u.primary_niche, u.bio, u.portfolio_url,
@@ -2109,7 +2414,7 @@ users.get('/sellers/pending', rateLimit(60, 60, 'sellers_pending'), async (c) =>
       try {
         const parsed = JSON.parse(row.seller_sample_photos)
         if (Array.isArray(parsed)) photos = parsed
-      } catch {}
+      } catch { }
     }
     return {
       ...row,
@@ -2124,7 +2429,7 @@ users.get('/sellers/pending', rateLimit(60, 60, 'sellers_pending'), async (c) =>
 // 2. Ambil seluruh seller dengan filter status
 users.get('/sellers', rateLimit(60, 60, 'sellers_list'), async (c) => {
   const user = c.get('user')
-  if (user.role !== 'super_admin') throw new HTTPException(403, { message: 'Akses ditolak.' })
+  if (!isPartnershipOrProductManager(user)) throw new HTTPException(403, { message: 'Akses ditolak. Fitur data seller hanya untuk Administrator dan Manager Kemitraan & Produk.' })
 
   const status = c.req.query('status') || 'all'
   const { limit, offset } = getPagination(c, 50, 100)
@@ -2159,7 +2464,7 @@ users.get('/sellers', rateLimit(60, 60, 'sellers_list'), async (c) => {
       try {
         const parsed = JSON.parse(row.seller_sample_photos)
         if (Array.isArray(parsed)) photos = parsed
-      } catch {}
+      } catch { }
     }
     return {
       ...row,
@@ -2173,13 +2478,23 @@ users.get('/sellers', rateLimit(60, 60, 'sellers_list'), async (c) => {
 // 3. Setujui seller
 users.put('/sellers/:id/approve', rateLimit(30, 60, 'approve_seller'), async (c) => {
   const user = c.get('user')
-  if (user.role !== 'super_admin') throw new HTTPException(403, { message: 'Hanya super admin yang dapat menyetujui kemitraan seller.' })
+  if (!isPartnershipOrProductManager(user)) throw new HTTPException(403, { message: 'Hanya administrator dan Manager Kemitraan & Produk yang dapat menyetujui kemitraan seller.' })
 
   const targetId = c.req.param('id')
-  const seller = await c.env.DB.prepare('SELECT id, email, seller_status FROM users WHERE id = ?').bind(targetId).first()
+  let customMessage: string | undefined
+  try {
+    const rawBody = await c.req.json()
+    if (rawBody && typeof rawBody.custom_message === 'string') {
+      customMessage = cleanText(rawBody.custom_message.trim())
+    }
+  } catch {
+    // Body bersifat opsional
+  }
+
+  const seller = await c.env.DB.prepare('SELECT id, email, name, phone_number, store_name, seller_status FROM users WHERE id = ?').bind(targetId).first<{ id: string; email: string; name: string | null; phone_number: string | null; store_name: string | null; seller_status: string }>()
   if (!seller) throw new HTTPException(404, { message: 'Calon seller tidak ditemukan.' })
 
-  await c.env.DB.batch([
+  const res = await c.env.DB.batch([
     c.env.DB.prepare(`
       UPDATE users 
       SET seller_status = 'approved', 
@@ -2188,60 +2503,128 @@ users.put('/sellers/:id/approve', rateLimit(30, 60, 'approve_seller'), async (c)
           seller_rejection_reason = NULL,
           is_active = 1,
           updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
+      WHERE id = ? AND seller_status = 'pending'
     `).bind(user.id, targetId),
     c.env.DB.prepare("INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, 'role-seller')").bind(targetId)
   ])
 
-  return c.json({ message: 'Kemitraan seller berhasil disetujui. Seller kini dapat mengunggah produk.' })
+  if (res[0]?.meta?.changes === 0) {
+    throw new HTTPException(409, { message: 'Status calon seller telah berubah atau sudah diproses oleh admin lain.' })
+  }
+
+  // Notifikasi WhatsApp ke Seller
+  let waNotification: { phone: string; message: string; chat_url: string } | null = null
+  if (seller.phone_number) {
+    const template = await getWhatsAppTemplate(c.env.DB, 'wa_template_seller_approved', c.env.KV)
+    const portalUrl = c.env.MITRA_PORTAL_URL || 'https://mitra.asisten-guru.id'
+    const variables = {
+      nama_mitra: seller.name || 'Bapak/Ibu Pendidik',
+      nama_toko: seller.store_name || seller.name || 'Toko Mitra',
+      email_mitra: seller.email,
+      portal_mitra_url: portalUrl,
+      dashboard_mitra_url: `${portalUrl}/dashboard`,
+      tanggal: new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })
+    }
+    const finalMsg = customMessage && customMessage.length > 0 ? customMessage : compileTemplate(template, variables)
+    waNotification = {
+      phone: seller.phone_number,
+      message: finalMsg,
+      chat_url: buildWhatsAppChatUrl(seller.phone_number, finalMsg)
+    }
+    c.executionCtx.waitUntil(sendWhatsAppNotification({ phone: seller.phone_number, message: finalMsg, env: c.env }))
+  }
+
+  return c.json({
+    message: 'Kemitraan seller berhasil disetujui. Seller kini dapat mengunggah produk.',
+    wa_notification: waNotification
+  })
 })
 
 // 4. Tolak seller
 const rejectSellerSchema = z.object({
   rejection_reason: z.string().min(5, 'Alasan penolakan minimal 5 karakter').optional(),
-  reason: z.string().min(5, 'Alasan penolakan minimal 5 karakter').optional()
+  reason: z.string().min(5, 'Alasan penolakan minimal 5 karakter').optional(),
+  custom_message: z.string().optional()
 }).refine(data => data.rejection_reason || data.reason, {
   message: 'Alasan penolakan minimal 5 karakter wajib disertakan.'
 }).transform(data => ({
-  rejection_reason: cleanText((data.rejection_reason || data.reason)!)
+  rejection_reason: cleanText((data.rejection_reason || data.reason)!),
+  custom_message: data.custom_message ? cleanText(data.custom_message.trim()) : undefined
 }))
 
 users.put('/sellers/:id/reject', rateLimit(30, 60, 'reject_seller'), zValidator('json', rejectSellerSchema), async (c) => {
   const user = c.get('user')
-  if (user.role !== 'super_admin') throw new HTTPException(403, { message: 'Hanya super admin yang dapat menolak pendaftaran seller.' })
+  if (!isPartnershipOrProductManager(user)) throw new HTTPException(403, { message: 'Hanya administrator dan Manager Kemitraan & Produk yang dapat menolak pendaftaran seller.' })
 
   const targetId = c.req.param('id')
-  const { rejection_reason } = c.req.valid('json')
+  const { rejection_reason, custom_message } = c.req.valid('json')
 
-  const seller = await c.env.DB.prepare('SELECT id FROM users WHERE id = ?').bind(targetId).first()
+  const seller = await c.env.DB.prepare('SELECT id, email, name, phone_number, store_name, seller_status FROM users WHERE id = ?').bind(targetId).first<{ id: string; email: string; name: string | null; phone_number: string | null; store_name: string | null; seller_status: string }>()
   if (!seller) throw new HTTPException(404, { message: 'Calon seller tidak ditemukan.' })
 
-  // Tolak seller dan nonaktifkan seluruh produknya jika ada (arsip) tanpa menghapus file di R2
-  await c.env.DB.batch([
+  // Tolak seller dan nonaktifkan seluruh produknya jika ada (arsip) tanpa menghapus file di R2 (Atomic check)
+  const dbProducts = c.env.DB_PRODUCTS || c.env.DB
+  const res = await c.env.DB.batch([
     c.env.DB.prepare(`
       UPDATE users 
       SET seller_status = 'rejected', 
           seller_rejection_reason = ?,
           updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).bind(rejection_reason, targetId),
-    c.env.DB.prepare(`
-      UPDATE products 
-      SET status = 'archived', 
-          updated_at = CURRENT_TIMESTAMP 
-      WHERE author_id = ? AND status IN ('published', 'pending_review')
-    `).bind(targetId)
+      WHERE id = ? AND seller_status IN ('pending', 'approved')
+    `).bind(rejection_reason, targetId)
   ])
 
-  c.executionCtx.waitUntil(invalidateProductCaches(c.env.KV))
+  await dbProducts.prepare(`
+    UPDATE products 
+    SET status = 'archived', 
+        updated_at = CURRENT_TIMESTAMP 
+    WHERE author_id = ? AND status IN ('published', 'pending_review')
+  `).bind(targetId).run()
 
-  return c.json({ message: 'Pendaftaran seller berhasil ditolak dan seluruh produk telah dinonaktifkan dari etalase.' })
+  if (res[0]?.meta?.changes === 0) {
+    throw new HTTPException(409, { message: 'Status calon seller telah berubah atau sudah diproses oleh admin lain.' })
+  }
+
+  c.executionCtx.waitUntil((async () => {
+    await invalidateProductCaches(c.env.KV).catch(() => { })
+    if (c.env.DB_ANALYTICS) {
+      await c.env.DB_ANALYTICS.prepare('DELETE FROM store_daily_analytics WHERE seller_id = ?').bind(targetId).run().catch(() => { })
+    }
+    await c.env.KV.delete(`valid_seller:${targetId}`).catch(() => { })
+  })())
+
+  // Notifikasi WhatsApp Penolakan
+  let waNotification: { phone: string; message: string; chat_url: string } | null = null
+  if (seller.phone_number) {
+    const template = await getWhatsAppTemplate(c.env.DB, 'wa_template_seller_rejected', c.env.KV)
+    const portalUrl = c.env.MITRA_PORTAL_URL || 'https://mitra.asisten-guru.id'
+    const variables = {
+      nama_mitra: seller.name || 'Bapak/Ibu Pendidik',
+      nama_toko: seller.store_name || seller.name || 'Toko Mitra',
+      email_mitra: seller.email,
+      catatan_kurasi: rejection_reason,
+      portal_mitra_url: portalUrl,
+      tanggal: new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })
+    }
+    const finalMsg = custom_message && custom_message.length > 0 ? custom_message : compileTemplate(template, variables)
+    waNotification = {
+      phone: seller.phone_number,
+      message: finalMsg,
+      chat_url: buildWhatsAppChatUrl(seller.phone_number, finalMsg)
+    }
+    c.executionCtx.waitUntil(sendWhatsAppNotification({ phone: seller.phone_number, message: finalMsg, env: c.env }))
+  }
+
+  return c.json({
+    message: 'Pendaftaran seller berhasil ditolak dan seluruh produk telah dinonaktifkan dari etalase.',
+    wa_notification: waNotification
+  })
 })
 
 // 5. Suspend / Bekukan seller
 users.put('/sellers/:id/suspend', rateLimit(30, 60, 'suspend_seller'), async (c) => {
   const user = c.get('user')
-  if (user.role !== 'super_admin') throw new HTTPException(403, { message: 'Hanya super admin yang dapat menangguhkan kemitraan seller.' })
+  if (!isPartnershipOrProductManager(user)) throw new HTTPException(403, { message: 'Hanya administrator dan Manager Kemitraan & Produk yang dapat menangguhkan kemitraan seller.' })
 
   const targetId = c.req.param('id')
   const seller = await c.env.DB.prepare('SELECT id FROM users WHERE id = ?').bind(targetId).first()
@@ -2250,6 +2633,7 @@ users.put('/sellers/:id/suspend', rateLimit(30, 60, 'suspend_seller'), async (c)
   // 1. Bekukan status seller dan cabut seluruh refresh token login
   // 2. Nonaktifkan seluruh produk seller dari etalase publik (ubah status menjadi 'archived')
   // CATATAN KRUSIAL: Berkas di R2 TIDAK DIHAPUS untuk menjamin buyer yang telah membeli produk sebelumnya tetap dapat mengunduh berkas
+  const dbProducts = c.env.DB_PRODUCTS || c.env.DB
   await c.env.DB.batch([
     c.env.DB.prepare(`
       UPDATE users 
@@ -2259,18 +2643,277 @@ users.put('/sellers/:id/suspend', rateLimit(30, 60, 'suspend_seller'), async (c)
       WHERE id = ?
     `).bind(targetId),
     c.env.DB.prepare('DELETE FROM refresh_tokens WHERE user_id = ?').bind(targetId),
-    c.env.DB.prepare(`
-      UPDATE products 
-      SET status = 'archived', 
-          updated_at = CURRENT_TIMESTAMP 
-      WHERE author_id = ? AND status IN ('published', 'pending_review')
-    `).bind(targetId)
+    c.env.DB.prepare("DELETE FROM api_keys WHERE user_id = ? AND domain_scope = 'seller'").bind(targetId),
+    c.env.DB.prepare("DELETE FROM mcp_oauth_sessions WHERE user_id = ? AND portal_domain = 'seller'").bind(targetId)
   ])
+  await dbProducts.prepare(`
+    UPDATE products 
+    SET status = 'archived', 
+        updated_at = CURRENT_TIMESTAMP 
+    WHERE author_id = ? AND status IN ('published', 'pending_review')
+  `).bind(targetId).run()
 
   // Invalidate cache etalase produk di KV agar perubahan langsung efektif di Frontend Hub
-  c.executionCtx.waitUntil(invalidateProductCaches(c.env.KV))
+  c.executionCtx.waitUntil((async () => {
+    await invalidateProductCaches(c.env.KV).catch(() => { })
+    await c.env.KV.delete(`valid_seller:${targetId}`).catch(() => { })
+  })())
 
   return c.json({ message: 'Kemitraan seller berhasil dibekukan. Semua produk telah dinonaktifkan dari etalase Frontend Hub, dan berkas digital tetap aman di penyimpanan untuk pembeli sebelumnya.' })
+})
+
+// ==============================================================================
+// MODUL KURASI PENULIS ARTIKEL (Editor, Admin, Super Admin)
+// ==============================================================================
+
+export const isEditorialCurator = (user: any): boolean => {
+  if (!user) return false
+  if (user.id === 'super_admin') return true
+  const role = (user.role || '').toLowerCase()
+  const permissions = user.permissions || []
+  return role === 'super_admin' || role === 'admin' || role === 'editor' || permissions.includes('publish_post')
+}
+
+// 1. Kirim Formulir Onboarding Calon Penulis (Anti-IDOR: hanya mengikat user.id sesi)
+const writerOnboardingSchema = z.object({
+  name: z.string().trim().min(2, 'Nama minimal 2 karakter').max(100, 'Nama maksimal 100 karakter'),
+  phone_number: z.string().trim().min(9, 'Nomor telepon/WhatsApp minimal 9 digit').max(20, 'Nomor maksimal 20 digit'),
+  bio: z.string().trim().max(500, 'Bio maksimal 500 karakter').optional().default(''),
+  primary_niche: z.string().trim().min(2, 'Bidang/niche fokus minimal 2 karakter').max(100, 'Niche maksimal 100 karakter'),
+  portfolio_url: z.string().trim().max(500).optional().nullable(),
+  writing_sample_url: z.string().trim().max(500).optional().nullable(),
+  writing_experience: z.string().trim().max(2000, 'Pengalaman menulis maksimal 2000 karakter').optional().default(''),
+  writing_motivation: z.string().trim().max(2000, 'Motivasi menulis maksimal 2000 karakter').optional().default(''),
+  terms_accepted: z.boolean().refine(v => v === true, {
+    message: 'Anda wajib membaca dan menyetujui Syarat dan Ketentuan Kontributor Penulis Asisten Guru.'
+  })
+}).transform(d => ({
+  name: cleanText(d.name),
+  phone_number: cleanText(d.phone_number),
+  bio: cleanText(d.bio),
+  primary_niche: cleanText(d.primary_niche),
+  portfolio_url: d.portfolio_url ? cleanText(d.portfolio_url) : null,
+  writing_sample_url: d.writing_sample_url ? cleanText(d.writing_sample_url) : null,
+  writing_experience: cleanText(d.writing_experience),
+  writing_motivation: cleanText(d.writing_motivation),
+  terms_accepted: d.terms_accepted
+}))
+
+users.post('/writer/onboarding', rateLimit(5, 300, 'writer_onboard'), zValidator('json', writerOnboardingSchema), async (c) => {
+  const user = c.get('user')
+  const data = c.req.valid('json')
+
+  // Cek apakah akun aktif
+  const existing = await c.env.DB.prepare('SELECT id, is_active, writer_status FROM users WHERE id = ?').bind(user.id).first<any>()
+  if (!existing || existing.is_active === 0) {
+    throw new HTTPException(403, { message: 'Akun Anda tidak aktif atau telah dinonaktifkan. Hubungi administrator.' })
+  }
+
+  // Jika sudah disetujui, tidak perlu onboarding lagi
+  if (existing.writer_status === 'approved') {
+    return c.json({ message: 'Akun Anda sudah disetujui sebagai Penulis resmi.', writer_status: 'approved' })
+  }
+
+  // Simpan data pendaftaran dan set status menjadi 'pending'
+  await c.env.DB.prepare(`
+    UPDATE users 
+    SET name = ?,
+        phone_number = ?,
+        bio = ?,
+        primary_niche = ?,
+        portfolio_url = ?,
+        writing_sample_url = ?,
+        writing_experience = ?,
+        writing_motivation = ?,
+        writer_status = 'pending',
+        writer_applied_at = CURRENT_TIMESTAMP,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).bind(
+    data.name,
+    data.phone_number,
+    data.bio,
+    data.primary_niche,
+    data.portfolio_url || data.writing_sample_url,
+    data.writing_sample_url || data.portfolio_url,
+    data.writing_experience,
+    data.writing_motivation,
+    user.id
+  ).run()
+
+  if (c.env.DB_POSTS && data.name) {
+    c.executionCtx.waitUntil(
+      c.env.DB_POSTS.prepare('UPDATE posts SET author_name = ? WHERE author_id = ?')
+        .bind(data.name, user.id).run().catch(() => {})
+    )
+  }
+
+  return c.json({
+    message: 'Pengajuan pendaftaran penulis berhasil dikirim. Tim editorial kami akan meninjau profil Anda dalam waktu 1x24 jam.',
+    writer_status: 'pending'
+  })
+})
+
+// 2. Cek Status Kurasi Penulis Pengguna yang Sedang Login
+users.get('/writer/status', async (c) => {
+  const user = c.get('user')
+  const row = await c.env.DB.prepare(`
+    SELECT writer_status, writer_applied_at, writer_approved_at, writer_rejection_reason, primary_niche, portfolio_url, writing_sample_url
+    FROM users 
+    WHERE id = ?
+  `).bind(user.id).first<any>()
+
+  if (!row) throw new HTTPException(404, { message: 'Data pengguna tidak ditemukan.' })
+
+  return c.json({
+    writer_status: row.writer_status || 'none',
+    writer_applied_at: row.writer_applied_at || null,
+    writer_approved_at: row.writer_approved_at || null,
+    writer_rejection_reason: row.writer_rejection_reason || null,
+    primary_niche: row.primary_niche || null,
+    portfolio_url: row.portfolio_url || row.writing_sample_url || null
+  })
+})
+
+// 3. Daftar Antrean Calon Penulis Pending (Khusus Editor, Admin, Super Admin)
+users.get('/writers/pending', rateLimit(60, 60, 'get_pending_writers'), async (c) => {
+  const user = c.get('user')
+  if (!isEditorialCurator(user)) {
+    throw new HTTPException(403, { message: 'Akses ditolak. Hanya Editor, Admin, dan Super Admin yang dapat meninjau antrean kurasi penulis.' })
+  }
+
+  const { limit, offset } = getPagination(c, 50, 100)
+  const rows = await c.env.DB.prepare(`
+    SELECT id, email, name, avatar_url, phone_number, bio, primary_niche, portfolio_url, writing_sample_url, writing_experience, writing_motivation, writer_status, writer_applied_at
+    FROM users
+    WHERE writer_status = 'pending'
+    ORDER BY writer_applied_at ASC
+    LIMIT ? OFFSET ?
+  `).bind(limit, offset).all()
+
+  const total = await c.env.DB.prepare("SELECT COUNT(*) as count FROM users WHERE writer_status = 'pending'").first<{ count: number }>()
+
+  return c.json({
+    data: rows.results || [],
+    pagination: {
+      total: total?.count || 0,
+      limit,
+      offset
+    }
+  })
+})
+
+// 4. Daftar Seluruh Riwayat Penulis (Khusus Editor, Admin, Super Admin)
+users.get('/writers', rateLimit(60, 60, 'get_all_writers'), async (c) => {
+  const user = c.get('user')
+  if (!isEditorialCurator(user)) {
+    throw new HTTPException(403, { message: 'Akses ditolak. Hanya Editor, Admin, dan Super Admin yang dapat mengakses data penulis.' })
+  }
+
+  const { limit, offset } = getPagination(c, 50, 100)
+  const status = c.req.query('status') // 'all', 'pending', 'approved', 'rejected'
+  const search = c.req.query('search')
+
+  let query = `
+    SELECT id, email, name, avatar_url, phone_number, bio, primary_niche, portfolio_url, writing_sample_url, writing_experience, writing_motivation, writer_status, writer_applied_at, writer_approved_at, writer_rejection_reason
+    FROM users
+    WHERE writer_status != 'none'
+  `
+  const params: any[] = []
+
+  if (status && status !== 'all') {
+    query += " AND writer_status = ?"
+    params.push(status)
+  }
+
+  if (search) {
+    query += " AND (name LIKE ? OR email LIKE ? OR primary_niche LIKE ?)"
+    const p = `%${search}%`
+    params.push(p, p, p)
+  }
+
+  query += " ORDER BY writer_applied_at DESC LIMIT ? OFFSET ?"
+  params.push(limit, offset)
+
+  const rows = await c.env.DB.prepare(query).bind(...params).all()
+  return c.json({ data: rows.results || [] })
+})
+
+// 5. Setujui Pendaftaran Penulis (Khusus Editor, Admin, Super Admin)
+const approveWriterSchema = z.object({
+  custom_message: z.string().optional()
+})
+
+users.put('/writers/:id/approve', rateLimit(30, 60, 'approve_writer'), zValidator('json', approveWriterSchema), async (c) => {
+  const user = c.get('user')
+  if (!isEditorialCurator(user)) {
+    throw new HTTPException(403, { message: 'Akses ditolak. Hanya Editor, Admin, dan Super Admin yang dapat menyetujui pendaftaran penulis.' })
+  }
+
+  const targetId = c.req.param('id')
+  const targetUser = await c.env.DB.prepare('SELECT id, email, name, phone_number, writer_status FROM users WHERE id = ?').bind(targetId).first<any>()
+  if (!targetUser) throw new HTTPException(404, { message: 'Calon penulis tidak ditemukan.' })
+
+  // Atomic Update status menjadi 'approved' dan sematkan role-writer
+  const res = await c.env.DB.batch([
+    c.env.DB.prepare(`
+      UPDATE users 
+      SET writer_status = 'approved',
+          writer_approved_at = CURRENT_TIMESTAMP,
+          writer_approved_by = ?,
+          is_active = 1,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND writer_status IN ('pending', 'rejected', 'none')
+    `).bind(user.id, targetId),
+    c.env.DB.prepare("INSERT OR IGNORE INTO user_roles (user_id, role_id) VALUES (?, 'role-writer')").bind(targetId)
+  ])
+
+  if (res[0]?.meta?.changes === 0) {
+    throw new HTTPException(409, { message: 'Status calon penulis telah berubah atau sudah diproses sebelumnya.' })
+  }
+
+  return c.json({
+    message: `Pendaftaran penulis ${targetUser.name || targetUser.email} berhasil disetujui. Pengguna kini memiliki hak akses Penulis resmi.`
+  })
+})
+
+// 6. Tolak Pendaftaran Penulis (Khusus Editor, Admin, Super Admin)
+const rejectWriterSchema = z.object({
+  rejection_reason: z.string().min(5, 'Alasan penolakan minimal 5 karakter wajib disertakan')
+}).transform(d => ({
+  rejection_reason: cleanText(d.rejection_reason)
+}))
+
+users.put('/writers/:id/reject', rateLimit(30, 60, 'reject_writer'), zValidator('json', rejectWriterSchema), async (c) => {
+  const user = c.get('user')
+  if (!isEditorialCurator(user)) {
+    throw new HTTPException(403, { message: 'Akses ditolak. Hanya Editor, Admin, dan Super Admin yang dapat menolak pendaftaran penulis.' })
+  }
+
+  const targetId = c.req.param('id')
+  const { rejection_reason } = c.req.valid('json')
+
+  const targetUser = await c.env.DB.prepare('SELECT id, email, name, writer_status FROM users WHERE id = ?').bind(targetId).first<any>()
+  if (!targetUser) throw new HTTPException(404, { message: 'Calon penulis tidak ditemukan.' })
+
+  const res = await c.env.DB.batch([
+    c.env.DB.prepare(`
+      UPDATE users 
+      SET writer_status = 'rejected',
+          writer_rejection_reason = ?,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND writer_status IN ('pending', 'approved', 'none')
+    `).bind(rejection_reason, targetId),
+    c.env.DB.prepare("DELETE FROM user_roles WHERE user_id = ? AND role_id = 'role-writer'").bind(targetId)
+  ])
+
+  if (res[0]?.meta?.changes === 0) {
+    throw new HTTPException(409, { message: 'Status calon penulis telah berubah atau sudah diproses sebelumnya.' })
+  }
+
+  return c.json({
+    message: `Pendaftaran calon penulis ${targetUser.name || targetUser.email} ditolak dengan catatan evaluasi.`
+  })
 })
 
 export default users

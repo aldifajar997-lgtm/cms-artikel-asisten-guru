@@ -2,18 +2,44 @@
 <html lang="id">
   <head>
     <meta charset="UTF-8" />
+    <script>
+      (function() {
+        var h = window.location.hostname.toLowerCase();
+        if (h === 'asisten-guru.my.id') {
+          var meta = document.createElement('meta');
+          meta.name = 'robots';
+          meta.content = 'noindex, nofollow, noarchive';
+          document.head.appendChild(meta);
+          window.location.replace('https://seo.asisten-guru.id' + window.location.pathname + window.location.search + window.location.hash);
+        }
+      })();
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/svg+xml" href="/logo3.svg" />
-    <title>SEO ASISTEN GURU</title>
-    <meta name="description" content="Aplikasi worker SEO minimalis untuk pembuatan artikel fokus tinggi, pengelolaan daftar artikel, kategori, dan profil penulis dengan aksen hijau tosca." />
-    <meta property="og:title" content="SEO ASISTEN GURU" />
-    <meta property="og:description" content="Aplikasi worker SEO minimalis untuk pembuatan artikel fokus tinggi, pengelolaan daftar artikel, kategori, dan profil penulis dengan aksen hijau tosca." />
+    <link rel="canonical" href="https://seo.asisten-guru.id/" />
+
+    <!-- Sinyal Geografis & Bahasa (GEO - Indonesia) -->
+    <meta name="geo.region" content="ID" />
+    <meta name="geo.placename" content="Indonesia" />
+    <meta name="content-language" content="id-ID" />
+    <meta name="language" content="Indonesian" />
+
+    <title>Studio Konten & SEO Penulis — Asisten Guru</title>
+    <meta name="description" content="Ruang publikasi artikel, kurasi kepenulisan, dan optimasi SEO/GEO terpadu untuk pendidik dan penulis inspiratif di platform Asisten Guru." />
+    <meta property="og:title" content="Studio Konten & SEO Penulis — Asisten Guru" />
+    <meta property="og:description" content="Ruang publikasi artikel, kurasi kepenulisan, dan optimasi SEO/GEO terpadu untuk pendidik dan penulis inspiratif di platform Asisten Guru." />
     <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://seo.asisten-guru.id/" />
+    <meta property="og:site_name" content="Asisten Guru" />
+    <meta property="og:locale" content="id_ID" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:site" content="@asisten_guru24" />
+    <meta name="twitter:title" content="Studio Konten & SEO Penulis — Asisten Guru" />
+    <meta name="twitter:description" content="Ruang publikasi artikel, kurasi kepenulisan, dan optimasi SEO/GEO terpadu untuk pendidik dan penulis inspiratif di platform Asisten Guru." />
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap" rel="stylesheet">
-    <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+    <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>
   </head>
   <body class="bg-slate-50/50 text-slate-800 antialiased selection:bg-teal-100 selection:text-teal-900">
     <div id="root"></div>

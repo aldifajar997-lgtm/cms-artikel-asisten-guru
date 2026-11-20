@@ -2,6 +2,14 @@
 <html lang="id">
   <head>
     <meta charset="UTF-8" />
+    <script>
+      (function() {
+        var h = window.location.hostname.toLowerCase();
+        if (h === 'mitra.asisten-guru.my.id') {
+          window.location.replace('https://mitra.asisten-guru.id' + window.location.pathname + window.location.search + window.location.hash);
+        }
+      })();
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Portal Mitra Seller Center — Marketplace Asisten Guru</title>
     <meta name="description" content="Pusat niaga dan portal resmi mitra kreator Asisten Guru. Publikasikan modul ajar, perangkat kurikulum merdeka, dan produk digital edukasi ke ribuan guru di marketplace asisten-guru.id." />

@@ -74,7 +74,7 @@ export const StoreAppearanceStudio: React.FC<StoreAppearanceStudioProps> = ({
   const [slugDisclaimerAgreed, setSlugDisclaimerAgreed] = useState(false);
   const [showConfirmSlugModal, setShowConfirmSlugModal] = useState(false);
   const [isSavingSlug, setIsSavingSlug] = useState(false);
-  const checkSlugDebounceRef = useRef<NodeJS.Timeout | null>(null);
+  const checkSlugDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setStoreSlugInput(profile.store_slug || '');
@@ -545,7 +545,9 @@ export const StoreAppearanceStudio: React.FC<StoreAppearanceStudioProps> = ({
   // Handler Hapus Background Kustom
   const handleRemoveBgImage = async () => {
     try {
-      await api.delete('/users/me/appearance/background');
+      if (appearance.background.imageUrl && !appearance.background.imageUrl.startsWith('/background-appearance/')) {
+        await api.delete('/users/me/appearance/background');
+      }
       const updatedConfig: StoreAppearanceConfig = {
         ...appearance,
         preset: 'custom',

@@ -64,6 +64,11 @@ export const calculateAdminFee = (
   const gross = Math.max(0, Number(grossAmount) || 0);
   const bps = Math.max(0, Number(feeBps) || 0);
   
+  // 0% komisi platform = Rp 0 mutlak tanpa batas minimum
+  if (bps === 0) {
+    return 0;
+  }
+  
   let fee = Math.floor((gross * bps) / 10000);
 
   if (minFee != null && fee < minFee) {
@@ -169,17 +174,19 @@ export const calculateProductEarningsWithPolicy = (
 ): DetailedProductEarnings => {
   const gross = Math.max(0, Number(price) || 0);
 
-  // 1. Ekstrak konfigurasi fee platform yang diatur Super Admin
+  // 1. Ekstrak konfigurasi fee platform yang diatur Super Admin (Prioritaskan Promo Override Khusus)
   let feeBps = 1500;
-  if (typeof policy?.fee_bps === 'number') {
+  if (typeof policy?.override?.fee_bps === 'number') {
+    feeBps = policy.override.fee_bps;
+  } else if (typeof policy?.fee_bps === 'number') {
     feeBps = policy.fee_bps;
   } else if (policy?.fee_percent) {
     const parsed = parseFloat(policy.fee_percent);
     if (!isNaN(parsed)) feeBps = Math.round(parsed * 100);
   }
 
-  const minFee = policy?.min_fee ?? null;
-  const maxFee = policy?.max_fee ?? null;
+  const minFee = feeBps === 0 ? null : (policy?.min_fee ?? null);
+  const maxFee = feeBps === 0 ? null : (policy?.max_fee ?? null);
 
   // 2. Ekstrak konfigurasi Midtrans yang diatur Super Admin
   const midtransPayer = policy?.midtrans?.payer || 'buyer';
@@ -298,7 +305,9 @@ export const calculateGrossFromTargetNet = (
   if (net <= 0) return 0;
 
   let feeBps = 1500;
-  if (typeof policy?.fee_bps === 'number') {
+  if (typeof policy?.override?.fee_bps === 'number') {
+    feeBps = policy.override.fee_bps;
+  } else if (typeof policy?.fee_bps === 'number') {
     feeBps = policy.fee_bps;
   } else if (policy?.fee_percent) {
     const parsed = parseFloat(policy.fee_percent);

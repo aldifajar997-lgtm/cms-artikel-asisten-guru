@@ -1,0 +1,19 @@
+{
+  "name": "asisten-guru-wa-gateway",
+  "version": "1.0.0",
+  "description": "Microservice WhatsApp Gateway Gratis Berbasis Baileys untuk Notifikasi CMS Asisten Guru",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.13",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "pino": "^9.6.0",
+    "qrcode": "^1.5.4",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

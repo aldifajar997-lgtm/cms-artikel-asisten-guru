@@ -80,7 +80,7 @@ export interface FaqConfig {
 }
 
 export interface StoreAppearanceConfig {
-  preset: 'emerald-scholar' | 'academic-navy' | 'warm-terracotta' | 'minimal-slate' | 'pastel-mint' | 'custom';
+  preset: 'emerald-scholar' | 'academic-navy' | 'warm-terracotta' | 'minimal-slate' | 'pastel-mint' | 'scandi-minimalist' | 'scandi-botanical' | 'custom';
   background: {
     type: 'color' | 'gradient' | 'image';
     value: string;
@@ -139,8 +139,55 @@ export interface Product {
   reviewed_at?: string;
   sales_count?: number;
   view_count?: number;
+  average_rating?: number;
+  total_reviews?: number;
+  author_id?: string;
+  author_name?: string;
+  author_email?: string;
+  author_phone?: string;
+  author_whatsapp?: string;
+  catatan_kurasi?: string | null;
+  reviewed_by?: string | null;
+  cover_image_url?: string | null;
+  detail_image_1_url?: string | null;
+  detail_image_2_url?: string | null;
+  detail_image_3_url?: string | null;
+  category_name?: string | null;
   created_at?: string;
   updated_at?: string;
+  session_media_keys?: string[];
+}
+
+export interface SellerApplicant {
+  id: string;
+  email: string;
+  name: string | null;
+  avatar_url: string | null;
+  phone_number?: string | null;
+  seller_status: 'pending' | 'approved' | 'rejected' | 'suspended';
+  seller_applied_at: string | null;
+  seller_approved_at: string | null;
+  seller_rejection_reason: string | null;
+  bank_name: string | null;
+  bank_account_number: string | null;
+  bank_account_holder: string | null;
+  bio?: string | null;
+  created_at: string;
+  seller_sample_photos?: string[] | string | null;
+  personal_address?: string | null;
+  gender?: string | null;
+  birth_date?: string | null;
+  store_name?: string | null;
+  store_description?: string | null;
+  store_address?: string | null;
+}
+
+export interface ProductReview {
+  id: string;
+  rating: number;
+  comment: string | null;
+  created_at: string;
+  user_id?: string;
 }
 
 export interface Category {
@@ -152,6 +199,15 @@ export interface Category {
   color?: string;
   productCount?: number;
 }
+export interface FeePolicyOverride {
+  id: string;
+  label: string;
+  fee_bps: number;
+  valid_from: string;
+  valid_until: string | null;
+  waive_disbursement_fee: boolean;
+}
+
 export interface FeePolicy {
   id?: string;
   fee_percent: string;
@@ -162,6 +218,7 @@ export interface FeePolicy {
   min_withdrawal_amount?: number;
   min_product_price?: number;
   bank_disbursement_fee?: number;
+  override?: FeePolicyOverride | null;
   midtrans?: {
     payer: 'buyer' | 'platform' | 'seller';
     payer_label: string;
@@ -372,6 +429,8 @@ export interface SellerDashboardAnalytics {
     total_products: number;
     published_count: number;
     draft_count: number;
+    pending_review_count?: number;
+    revision_count?: number;
     archived_count: number;
     total_views: number;
     total_sales: number;

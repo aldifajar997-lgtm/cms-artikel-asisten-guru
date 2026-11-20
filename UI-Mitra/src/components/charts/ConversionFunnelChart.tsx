@@ -97,7 +97,7 @@ export const ConversionFunnelChart: React.FC<ConversionFunnelChartProps> = ({
                         {step.count.toLocaleString('id-ID')}
                       </span>
                       <span className="text-stone-400 text-[11px]">
-                        {idx === 0 ? 'awal' : `${step.step_conversion_rate}% lolos`}
+                        {idx === 0 ? 'awal' : `${Math.min(100, step.step_conversion_rate)}% lolos`}
                       </span>
                     </div>
                   </div>
@@ -118,9 +118,13 @@ export const ConversionFunnelChart: React.FC<ConversionFunnelChartProps> = ({
                     <div className="flex items-center gap-2 px-3 py-0.5 text-[10.5px] text-stone-400">
                       <ArrowDown className="w-3 h-3 text-stone-300" />
                       <span>
-                        {step.count > 0 && steps[idx + 1].count < step.count
-                          ? `${Math.round(((step.count - steps[idx + 1].count) / step.count) * 100)}% beralih / keluar`
-                          : 'Lolos ke tahap berikutnya'}
+                        {step.count === 0 ? (
+                          'Belum ada interaksi'
+                        ) : steps[idx + 1].count < step.count ? (
+                          `${Math.round(((step.count - steps[idx + 1].count) / step.count) * 100)}% beralih / keluar`
+                        ) : (
+                          '100% lolos ke tahap berikutnya'
+                        )}
                       </span>
                     </div>
                   )}

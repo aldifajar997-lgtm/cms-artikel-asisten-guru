@@ -27,5 +27,10 @@ export const getMediaUrl = (keyOrUrl?: string | null): string => {
     return origin ? `${origin}/${clean}` : `/${clean}`;
   }
 
+  // Dukungan untuk aset preset wallpaper bawaan di folder public/background-appearance
+  if (clean.startsWith('background-appearance/')) {
+    return `/${clean}`;
+  }
+
   return `${baseUrl}/media/${clean}`;
 };

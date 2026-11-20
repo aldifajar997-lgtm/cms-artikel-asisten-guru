@@ -218,6 +218,27 @@ export const StoreProfile: React.FC<StoreProfileProps> = ({ profile, initialCate
         return;
       }
 
+      // Normalisasi URL gambar ke relative path (/api/media/...) agar backend PUT /users/me tidak salah mengira URL berubah
+      let normalizedAvatarUrl = avatarUrl || undefined;
+      if (normalizedAvatarUrl && normalizedAvatarUrl.startsWith('http')) {
+        try {
+          const parsedUrl = new URL(normalizedAvatarUrl);
+          if (parsedUrl.pathname.startsWith('/api/media/')) {
+            normalizedAvatarUrl = parsedUrl.pathname;
+          }
+        } catch {}
+      }
+
+      let normalizedCoverUrl = coverUrl || undefined;
+      if (normalizedCoverUrl && normalizedCoverUrl.startsWith('http')) {
+        try {
+          const parsedUrl = new URL(normalizedCoverUrl);
+          if (parsedUrl.pathname.startsWith('/api/media/')) {
+            normalizedCoverUrl = parsedUrl.pathname;
+          }
+        } catch {}
+      }
+
       const payload: any = {
         name: name.trim() || undefined,
         phone_number: cleanPhone || null,
@@ -230,8 +251,8 @@ export const StoreProfile: React.FC<StoreProfileProps> = ({ profile, initialCate
         bio: storeDescription.trim() || undefined,
         primaryNiche: primaryNiche.trim() || undefined,
         portfolioUrl: portfolioUrl.trim() || undefined,
-        avatar_url: avatarUrl || undefined,
-        cover_url: coverUrl || undefined,
+        avatar_url: normalizedAvatarUrl,
+        cover_url: normalizedCoverUrl,
         bank_name: bankName.trim() || undefined,
         bank_account_number: bankAccountNumber.trim() || undefined,
         bank_account_holder: bankAccountHolder.trim() || undefined,

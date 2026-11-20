@@ -31,12 +31,13 @@ export async function runMarketplaceR2GarbageCollector(
 
   const activeKeys = new Set<string>()
   const PAGE_SIZE = 1000
+  const dbProducts = env.DB_PRODUCTS || env.DB
 
   // 1. Kumpulkan seluruh r2 key yang digunakan pada tabel products dengan paginasi
   try {
     let productOffset = 0
     while (true) {
-      const pBatch = await env.DB.prepare(
+      const pBatch = await dbProducts.prepare(
         'SELECT file_r2_key, cover_image_key, detail_image_1_key, detail_image_2_key, detail_image_3_key FROM products LIMIT ? OFFSET ?'
       ).bind(PAGE_SIZE, productOffset).all()
 
@@ -59,32 +60,35 @@ export async function runMarketplaceR2GarbageCollector(
     return report // Batalkan segera jika query database produk gagal
   }
 
-  // 2. PROTEKSI HAK UNDUH PEMBELI AKTIF:
-  // Kumpulkan snapshot r2 key dari transaksi penjualan yang MASIH AKTIF (pembelian <= 7 hari ATAU sengketa/komplain terbuka).
-  // Berkas versi lama yang sudah tidak memiliki pembeli aktif akan dibersihkan secara aman dari R2.
+  // 2. PROTEKSI HAK UNDUH PEMBELI AKTIF SESUAI KEBIJAKAN HUB:
+  // Kebijakan Hub membatasi masa unduh buyer maksimal 3 hari sejak pembayaran (kuota 7x/hari).
+  // GC menerapkan retensi presisi untuk snapshot berkas versi lama (purchased_file_r2_key):
+  // - Masa unduh aktif: paid_at >= datetime('now', '-4 days') (3 hari hak unduh Hub + 1 hari safety buffer toleransi waktu/jam kerja).
+  // - Masa komplain garansi aktif: dispute_status IN ('complained', 'under_review') mutlak dilindungi hingga sengketa tuntas.
   try {
+    const dbTransactions = env.DB_TRANSACTIONS || env.DB
     let txOffset = 0
     while (true) {
       let txBatch: any
       try {
-        // Mode utama: Hanya lindungi file transaksi aktif (< 7 hari) atau yang sedang disengketakan (dispute_status = 'open')
-        txBatch = await env.DB.prepare(`
+        // Mode utama: Lindungi file transaksi aktif (< 4 hari) atau yang sedang dalam proses komplain
+        txBatch = await dbTransactions.prepare(`
           SELECT DISTINCT purchased_file_r2_key 
           FROM sale_transactions 
           WHERE purchased_file_r2_key IS NOT NULL 
             AND (
-              paid_at >= datetime('now', '-7 days') 
-              OR dispute_status = 'open'
+              paid_at >= datetime('now', '-4 days') 
+              OR dispute_status IN ('complained', 'under_review')
             )
           LIMIT ? OFFSET ?
         `).bind(PAGE_SIZE, txOffset).all()
       } catch (colErr: any) {
         // Fallback backward-compatible jika kolom dispute_status belum ada di database lokal/lama
-        txBatch = await env.DB.prepare(`
+        txBatch = await dbTransactions.prepare(`
           SELECT DISTINCT purchased_file_r2_key 
           FROM sale_transactions 
           WHERE purchased_file_r2_key IS NOT NULL 
-            AND paid_at >= datetime('now', '-7 days')
+            AND paid_at >= datetime('now', '-4 days')
           LIMIT ? OFFSET ?
         `).bind(PAGE_SIZE, txOffset).all()
       }
@@ -107,7 +111,7 @@ export async function runMarketplaceR2GarbageCollector(
   // 3. DEFENSIVE SECURITY GUARD: Cegah penghapusan massal jika database memiliki produk aktif tetapi activeKeys kosong
   if (activeKeys.size === 0) {
     try {
-      const countCheck = await env.DB.prepare(
+      const countCheck = await dbProducts.prepare(
         'SELECT count(*) as total FROM products WHERE file_r2_key IS NOT NULL'
       ).first<{ total: number }>()
 
@@ -147,7 +151,8 @@ export async function runMarketplaceR2GarbageCollector(
           console.log(`[GC] Berhasil menghapus file yatim (orphan): ${object.key}`)
 
           // 4b. Hapus metadata dari tabel media D1 untuk menjaga konsistensi database
-          await env.DB.prepare('DELETE FROM media WHERE r2_key = ?').bind(object.key).run().catch((dbErr: any) => {
+          const dbMedia = env.DB_MEDIA || env.DB
+          await dbMedia.prepare('DELETE FROM media WHERE r2_key = ?').bind(object.key).run().catch((dbErr: any) => {
             console.warn(`[GC] Gagal membersihkan metadata media untuk key ${object.key}:`, dbErr)
           })
         } catch (delErr: any) {
@@ -193,9 +198,10 @@ export async function runArticleMediaGarbageCollector(
 
   // 1. Kumpulkan seluruh r2 key yang digunakan pada tabel posts (featured_image & content)
   try {
+    const dbPosts = env.DB_POSTS || env.DB
     let postOffset = 0
     while (true) {
-      const pBatch = await env.DB.prepare(
+      const pBatch = await dbPosts.prepare(
         'SELECT featured_image, content FROM posts LIMIT ? OFFSET ?'
       ).bind(PAGE_SIZE, postOffset).all()
 
@@ -231,13 +237,50 @@ export async function runArticleMediaGarbageCollector(
     return report
   }
 
+  // 1a. PROTEKSI DRAF PEMBARUAN ARTIKEL (post_revisions aktif: draft / pending_review / revision_requested)
+  try {
+    const dbPosts = env.DB_POSTS || env.DB
+    let revOffset = 0
+    while (true) {
+      const revBatch = await dbPosts.prepare(
+        "SELECT featured_image, content FROM post_revisions WHERE status IN ('draft', 'pending_review', 'revision_requested') LIMIT ? OFFSET ?"
+      ).bind(PAGE_SIZE, revOffset).all()
+
+      const revRows = (revBatch.results || []) as any[]
+      for (const row of revRows) {
+        if (row.featured_image) {
+          const match = String(row.featured_image).match(/\/api\/media\/([a-zA-Z0-9.\-_\/]+?)(?=["'\s>)]|$)/)
+          if (match && match[1]) {
+            activeKeys.add(match[1].replace(/\/+$/, ''))
+          } else if (!row.featured_image.includes('/') && !row.featured_image.includes(':')) {
+            activeKeys.add(row.featured_image)
+          }
+        }
+        if (row.content) {
+          const regex = /\/api\/media\/([a-zA-Z0-9.\-_\/]+?)(?=["'\s>)]|$)/g
+          let match: RegExpExecArray | null
+          while ((match = regex.exec(row.content)) !== null) {
+            if (match[1]) activeKeys.add(match[1].replace(/\/+$/, ''))
+          }
+        }
+      }
+
+      if (revRows.length < PAGE_SIZE) break
+      revOffset += PAGE_SIZE
+    }
+  } catch (revErr: any) {
+    // Abaikan jika tabel post_revisions belum dimigrasi pada database lama
+    console.warn('[GC ARTICLE WARNING] Gagal memindai post_revisions aktif:', revErr)
+  }
+
   // 1b. EFEK DOMINO PROTEKSI: Gambar cover & detail produk juga diunggah ke root R2 melalui /api/media.
   // Pastikan kunci cover dan detail produk dilindungi agar tidak terhapus oleh GC root R2.
   try {
+    const dbProducts = env.DB_PRODUCTS || env.DB
     let productOffset = 0
     while (true) {
-      const prodBatch = await env.DB.prepare(
-        'SELECT cover_image_key, detail_image_1_key, detail_image_2_key, detail_image_3_key FROM products LIMIT ? OFFSET ?'
+      const prodBatch = await dbProducts.prepare(
+        'SELECT cover_image_key, detail_image_1_key, detail_image_1_key, detail_image_2_key, detail_image_3_key FROM products LIMIT ? OFFSET ?'
       ).bind(PAGE_SIZE, productOffset).all()
 
       const pRows = (prodBatch.results || []) as any[]
@@ -260,7 +303,8 @@ export async function runArticleMediaGarbageCollector(
   // 2. DEFENSIVE SECURITY GUARD: Cegah penghapusan massal jika tabel posts ada data tetapi activeKeys kosong sama sekali
   if (activeKeys.size === 0) {
     try {
-      const countCheck = await env.DB.prepare(
+      const dbPosts = env.DB_POSTS || env.DB
+      const countCheck = await dbPosts.prepare(
         'SELECT count(*) as total FROM posts WHERE featured_image IS NOT NULL OR content IS NOT NULL'
       ).first<{ total: number }>()
 
@@ -314,7 +358,8 @@ export async function runArticleMediaGarbageCollector(
           console.log(`[GC ARTICLE] Berhasil menghapus file yatim (orphan) artikel: ${object.key}`)
 
           // 3b. Hapus metadata dari tabel media D1
-          await env.DB.prepare('DELETE FROM media WHERE r2_key = ?').bind(object.key).run().catch((dbErr: any) => {
+          const dbMedia = env.DB_MEDIA || env.DB
+          await dbMedia.prepare('DELETE FROM media WHERE r2_key = ?').bind(object.key).run().catch((dbErr: any) => {
             console.warn(`[GC ARTICLE] Gagal membersihkan metadata media untuk key ${object.key}:`, dbErr)
           })
         } catch (delErr: any) {

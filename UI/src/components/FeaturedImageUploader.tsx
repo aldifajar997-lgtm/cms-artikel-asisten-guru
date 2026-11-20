@@ -33,6 +33,12 @@ export const FeaturedImageUploader: React.FC<FeaturedImageUploaderProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
+    if (file.size > 2 * 1024 * 1024) {
+      setError('Ukuran berkas melebihi batas maksimal 2MB.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+
     setIsUploading(true);
     setError(null);
 
@@ -53,8 +59,9 @@ export const FeaturedImageUploader: React.FC<FeaturedImageUploaderProps> = ({
 
         onImageChange(uploadedUrl);
         if (onImageUploaded) {
+          const directKey = response.data.result[0].key || response.data.result[0].r2_key;
           const match = uploadedUrl.match(/\/api\/media\/([^\/"']+)/);
-          if (match) onImageUploaded(match[1]);
+          onImageUploaded(directKey || (match ? match[1] : uploadedUrl));
         }
 
         // Automatically suggest alt text based on keyword if alt text is empty
@@ -88,7 +95,7 @@ export const FeaturedImageUploader: React.FC<FeaturedImageUploaderProps> = ({
                 <ImageIcon className="w-6 h-6" />
               </div>
               <p className="text-sm font-bold text-slate-700">Unggah Cover Artikel</p>
-              <p className="text-xs text-slate-400 mt-1">JPG, PNG, atau WEBP (Max 5MB)</p>
+              <p className="text-xs text-slate-400 mt-1">JPG, PNG, atau WEBP (Maksimal 2MB)</p>
               <p className="text-[11px] text-slate-500 mt-2 font-medium bg-slate-200/50 px-2.5 py-1 rounded-md">Ukuran ideal: 1200 x 630 px (16:9)</p>
             </>
           )}

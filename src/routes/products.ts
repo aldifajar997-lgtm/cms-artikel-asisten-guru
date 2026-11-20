@@ -11,14 +11,37 @@ import { parseZipBuffer, extractZipEntry } from '../utils/zip-parser'
 import { scanMainFileBuffer, MalwareScanReport } from '../utils/malware-scanner'
 import { parseTrafficSource, parseDeviceType } from '../utils/traffic-parser'
 import { getClientIp } from '../utils/client-ip'
+import { compileTemplate, getWhatsAppTemplate, sendWhatsAppNotification, buildWhatsAppChatUrl, lookupSlugHistory, recordSlugHistory, recordAdminAuditLog } from '../services/notification'
 import xss from 'xss'
+import { getProductsDb, getEligibleSellerIdsJson, resolveSellerKey, attachSellerInfo, getSellerInfoMap, isSellerPubliclyEligible } from '../utils/products-db'
+import { cleanupOrphanedMediaKeys } from './posts'
 
+const getMediaDb = (env: Bindings): D1Database => env.DB_MEDIA || env.DB
+const getTransactionsDb = (env: Bindings): D1Database => env.DB_TRANSACTIONS || env.DB
 export function isSuperAdminOrAdmin(user: any): boolean {
   if (!user) return false
   if (user.role === 'super_admin') return true
   const roleStr = String(user.role || '').toLowerCase()
   const roles = roleStr.split(',').map((r: string) => r.trim())
   return roles.includes('super admin') || roles.includes('super_admin') || roles.includes('admin')
+}
+
+export function isPartnershipOrProductManager(user: any): boolean {
+  if (!user) return false
+  if (isSuperAdminOrAdmin(user)) return true
+  const roleStr = String(user.role || '').toLowerCase()
+  const roles = roleStr.split(',').map((r: string) => r.trim())
+  if (
+    roles.includes('role-partnership-product') ||
+    roles.includes('partnership_manager') ||
+    roles.includes('product_manager') ||
+    roles.includes('manager kemitraan & produk') ||
+    roles.includes('kurator produk')
+  ) {
+    return true
+  }
+  const perms = Array.isArray(user.permissions) ? user.permissions : []
+  return perms.includes('curate_product') || perms.includes('approve_seller')
 }
 
 const ALLOWED_IFRAME_HOSTS = [
@@ -48,6 +71,12 @@ export const sanitizeRichContent = (html: string): string => {
     whiteList: customWhiteList,
     stripIgnoreTag: true,
     stripIgnoreTagBody: ['script', 'style'],
+    onIgnoreTagAttr: (tag, name, value) => {
+      // Pertahankan atribut data-* secara aman (misal: data-align, data-size dari SunEditor)
+      if (name.startsWith('data-')) {
+        return `${name}="${(xss as any).escapeAttrValue(value)}"`
+      }
+    },
     onTagAttr: (tag, name, value) => {
       if (tag === 'iframe' && name === 'src') {
         try {
@@ -195,25 +224,24 @@ products.get('/public', async (c) => {
     })
   }
   
+  const dbProducts = getProductsDb(c.env)
+  const eligibleSellersJson = await getEligibleSellerIdsJson(c.env)
+
   let countQuery = `
     SELECT count(*) as total 
     FROM products p 
-    JOIN users u ON p.author_id = u.id
     WHERE p.status = 'published'
-      AND u.is_active = 1
-      AND (u.seller_status = 'approved' OR u.id = 'super_admin')
+      AND p.author_id IN (SELECT value FROM json_each(?))
   `
   let dataQuery = `
-    SELECT p.id, p.slug, p.title, p.price, p.original_price, p.cover_image_key, p.cover_image_alt, p.detail_image_1_key, p.detail_image_1_alt, p.detail_image_2_key, p.detail_image_2_alt, p.detail_image_3_key, p.detail_image_3_alt, p.description, p.created_at, p.category_id, p.meta_title, p.meta_description, p.view_count, p.sales_count, p.average_rating, p.total_reviews, c.name as category_name, c.slug as category_slug, u.id as seller_id, COALESCE(NULLIF(TRIM(u.store_name), ''), NULLIF(TRIM(u.name), ''), NULLIF(TRIM(u.store_slug), ''), 'Penjual Mitra') as seller_name, u.store_slug as seller_slug, u.avatar_url as seller_avatar_url, u.cover_url as seller_cover_url
+    SELECT p.id, p.slug, p.title, p.price, p.original_price, p.cover_image_key, p.cover_image_alt, p.detail_image_1_key, p.detail_image_1_alt, p.detail_image_2_key, p.detail_image_2_alt, p.detail_image_3_key, p.detail_image_3_alt, p.description, p.created_at, p.category_id, p.meta_title, p.meta_description, p.view_count, p.sales_count, p.average_rating, p.total_reviews, p.author_id, c.name as category_name, c.slug as category_slug
     FROM products p 
     LEFT JOIN categories c ON p.category_id = c.id
-    JOIN users u ON p.author_id = u.id
     WHERE p.status = 'published'
-      AND u.is_active = 1
-      AND (u.seller_status = 'approved' OR u.id = 'super_admin')
+      AND p.author_id IN (SELECT value FROM json_each(?))
   `
-  const countParams: any[] = []
-  const dataParams: any[] = []
+  const countParams: any[] = [eligibleSellersJson]
+  const dataParams: any[] = [eligibleSellersJson]
   
   if (safeSearch) {
     countQuery += " AND (p.title LIKE ? OR p.description LIKE ?)"
@@ -235,30 +263,36 @@ products.get('/public', async (c) => {
   }
 
   if (safeSellerId) {
-    countQuery += " AND (p.author_id = ? OR LOWER(u.store_slug) = LOWER(?))"
-    dataQuery += " AND (p.author_id = ? OR LOWER(u.store_slug) = LOWER(?))"
-    countParams.push(safeSellerId, safeSellerId)
-    dataParams.push(safeSellerId, safeSellerId)
+    // seller_id dapat berupa ID akun atau store_slug; diterjemahkan ke ID akun di basis data utama
+    const resolvedSellerId = (await resolveSellerKey(c.env, safeSellerId)) ?? '__tidak_ada_penjual__'
+    countQuery += " AND p.author_id = ?"
+    dataQuery += " AND p.author_id = ?"
+    countParams.push(resolvedSellerId)
+    dataParams.push(resolvedSellerId)
   }
   
   dataQuery += " ORDER BY p.created_at DESC LIMIT ? OFFSET ?"
   
-  const countResult = await c.env.DB.prepare(countQuery).bind(...countParams).first<{total: number}>()
+  const countResult = await dbProducts.prepare(countQuery).bind(...countParams).first<{total: number}>()
   const total = countResult?.total || 0
   
   dataParams.push(limit, offset)
-  const results = await c.env.DB.prepare(dataQuery).bind(...dataParams).all()
+  const results = await dbProducts.prepare(dataQuery).bind(...dataParams).all()
   
   const origin = new URL(c.req.url).origin;
-  const mappedResults = results.results.map((p: any) => ({
-    ...p,
-    cover_image_url: p.cover_image_key ? `${origin}/api/media/${p.cover_image_key}` : null,
-    detail_image_1_url: p.detail_image_1_key ? `${origin}/api/media/${p.detail_image_1_key}` : null,
-    detail_image_2_url: p.detail_image_2_key ? `${origin}/api/media/${p.detail_image_2_key}` : null,
-    detail_image_3_url: p.detail_image_3_key ? `${origin}/api/media/${p.detail_image_3_key}` : null,
-    seller_avatar_url: toAbsoluteMediaUrl(origin, p.seller_avatar_url),
-    seller_cover_url: toAbsoluteMediaUrl(origin, p.seller_cover_url)
-  }))
+  const withSeller = await attachSellerInfo(c.env, results.results as any[])
+  const mappedResults = withSeller.map((row: any) => {
+    const { author_id: _authorId, ...p } = row
+    return {
+      ...p,
+      cover_image_url: p.cover_image_key ? `${origin}/api/media/${p.cover_image_key}` : null,
+      detail_image_1_url: p.detail_image_1_key ? `${origin}/api/media/${p.detail_image_1_key}` : null,
+      detail_image_2_url: p.detail_image_2_key ? `${origin}/api/media/${p.detail_image_2_key}` : null,
+      detail_image_3_url: p.detail_image_3_key ? `${origin}/api/media/${p.detail_image_3_key}` : null,
+      seller_avatar_url: toAbsoluteMediaUrl(origin, p.seller_avatar_url),
+      seller_cover_url: toAbsoluteMediaUrl(origin, p.seller_cover_url)
+    }
+  })
 
   const responseData = { data: mappedResults, limit, offset, total }
 
@@ -273,34 +307,35 @@ products.get('/public', async (c) => {
 
 products.get('/public/:slug', async (c) => {
   const slug = c.req.param('slug')
+  const dbProducts = getProductsDb(c.env)
   
-  const product = await c.env.DB.prepare(`
-    SELECT p.id, p.slug, p.title, p.price, p.original_price, p.cover_image_key, p.cover_image_alt, p.detail_image_1_key, p.detail_image_1_alt, p.detail_image_2_key, p.detail_image_2_alt, p.detail_image_3_key, p.detail_image_3_alt, p.description, p.status, p.created_at, p.updated_at, p.category_id, p.meta_title, p.meta_description, p.view_count, p.sales_count, p.average_rating, p.total_reviews, c.name as category_name, c.slug as category_slug, u.id as seller_id, COALESCE(NULLIF(TRIM(u.store_name), ''), NULLIF(TRIM(u.name), ''), NULLIF(TRIM(u.store_slug), ''), 'Penjual Mitra') as seller_name, u.store_slug as seller_slug, u.avatar_url as seller_avatar_url, u.cover_url as seller_cover_url
+  const productRow = await dbProducts.prepare(`
+    SELECT p.id, p.slug, p.title, p.price, p.original_price, p.cover_image_key, p.cover_image_alt, p.detail_image_1_key, p.detail_image_1_alt, p.detail_image_2_key, p.detail_image_2_alt, p.detail_image_3_key, p.detail_image_3_alt, p.description, p.status, p.created_at, p.updated_at, p.category_id, p.meta_title, p.meta_description, p.view_count, p.sales_count, p.average_rating, p.total_reviews, p.author_id, c.name as category_name, c.slug as category_slug
     FROM products p 
     LEFT JOIN categories c ON p.category_id = c.id
-    JOIN users u ON p.author_id = u.id
     WHERE p.slug = ? 
       AND p.status = 'published'
-      AND u.is_active = 1
-      AND (u.seller_status = 'approved' OR u.id = 'super_admin')
-  `).bind(slug).first()
+  `).bind(slug).first<any>()
+
+  // Validasi real-time bahwa penjual masih aktif & disetujui (data akun ada di basis data utama)
+  let product: any = null
+  if (productRow && await isSellerPubliclyEligible(c.env, productRow.author_id)) {
+    const [withSeller] = await attachSellerInfo(c.env, [productRow])
+    const { author_id: _authorId, ...rest } = withSeller as any
+    product = rest
+  }
 
   if (!product) {
-    const history = await c.env.DB.prepare(
-      "SELECT reference_id FROM slug_history WHERE old_slug = ? AND type = 'product'"
-    ).bind(slug).first()
+    const history = await lookupSlugHistory(c.env, 'product', slug)
 
     if (history && history.reference_id) {
-      const realProduct = await c.env.DB.prepare(`
-        SELECT p.slug 
+      const realProduct = await dbProducts.prepare(`
+        SELECT p.slug, p.author_id
         FROM products p 
-        JOIN users u ON p.author_id = u.id 
         WHERE p.id = ? 
           AND p.status = 'published'
-          AND u.is_active = 1
-          AND (u.seller_status = 'approved' OR u.id = 'super_admin')
-      `).bind(history.reference_id).first<{ slug: string }>()
-      if (realProduct) {
+      `).bind(history.reference_id).first<{ slug: string; author_id: string }>()
+      if (realProduct && await isSellerPubliclyEligible(c.env, realProduct.author_id)) {
          return c.json({ is_redirect: true, new_slug: realProduct.slug }, 200)
       }
     }
@@ -345,21 +380,20 @@ products.get('/preview/:identifier', rateLimit(100, 60, 'preview_products'), asy
   }
 
   // Ambil data produk tanpa membatasi status (draft/pending_review/published)
-  const product = await c.env.DB.prepare(`
+  const previewRow = await getProductsDb(c.env).prepare(`
     SELECT p.id, p.slug, p.title, p.price, p.original_price, p.cover_image_key, p.cover_image_alt,
            p.detail_image_1_key, p.detail_image_1_alt, p.detail_image_2_key, p.detail_image_2_alt,
            p.detail_image_3_key, p.detail_image_3_alt, p.description, p.status, p.created_at, p.updated_at,
            p.category_id, p.meta_title, p.meta_description, p.view_count, p.sales_count, p.average_rating,
-           p.total_reviews, c.name as category_name, c.slug as category_slug, u.id as seller_id,
-           COALESCE(NULLIF(TRIM(u.store_name), ''), NULLIF(TRIM(u.name), ''), NULLIF(TRIM(u.store_slug), ''), 'Penjual Mitra') as seller_name,
-           u.store_slug as seller_slug, u.avatar_url as seller_avatar_url, u.cover_url as seller_cover_url
+           p.total_reviews, p.author_id, c.name as category_name, c.slug as category_slug
     FROM products p
     LEFT JOIN categories c ON p.category_id = c.id
-    JOIN users u ON p.author_id = u.id
     WHERE (p.id = ? OR p.slug = ?)
-  `).bind(identifier, identifier).first();
+  `).bind(identifier, identifier).first<any>();
 
-  if (!product) throw new HTTPException(404, { message: 'Produk tidak ditemukan atau draf telah dihapus.' });
+  if (!previewRow) throw new HTTPException(404, { message: 'Produk tidak ditemukan atau draf telah dihapus.' });
+  const [previewWithSeller] = await attachSellerInfo(c.env, [previewRow]);
+  const { author_id: _previewAuthorId, ...product } = previewWithSeller as any;
 
   // Verifikasi kecocokan token dengan produk
   if (String(product.id) !== String(payload.productId) && product.slug !== String(payload.productId)) {
@@ -386,7 +420,7 @@ products.get('/preview/:identifier', rateLimit(100, 60, 'preview_products'), asy
 
 products.post('/public/:slug/view', rateLimit(1, 60, (c) => `product_view_${c.req.param('slug')}`), async (c) => {
   const slug = c.req.param('slug')
-  await c.env.DB.prepare(`
+  await getProductsDb(c.env).prepare(`
     UPDATE products SET view_count = COALESCE(view_count, 0) + 1 
     WHERE slug = ? AND status = 'published'
   `).bind(slug).run()
@@ -418,7 +452,7 @@ products.post('/public/track-event', rateLimit(60, 60, (c) => `track_event_${get
 
     // 1. Jika sellerId belum ada tapi productId diberikan, cari author pemiliknya
     if (!sellerId && productId) {
-      const prodById = await c.env.DB.prepare(`
+      const prodById = await getProductsDb(c.env).prepare(`
         SELECT author_id FROM products WHERE id = ? LIMIT 1
       `).bind(productId).first<{ author_id: string }>()
       if (prodById) {
@@ -428,7 +462,7 @@ products.post('/public/track-event', rateLimit(60, 60, (c) => `track_event_${get
 
     // 2. Jika sellerId atau productId belum ada tapi product_slug diberikan, cari produk dan author
     if ((!sellerId || !productId) && body.product_slug) {
-      const prod = await c.env.DB.prepare(`
+      const prod = await getProductsDb(c.env).prepare(`
         SELECT id, author_id FROM products WHERE slug = ? LIMIT 1
       `).bind(body.product_slug).first<{ id: string; author_id: string }>()
       if (prod) {
@@ -451,10 +485,23 @@ products.post('/public/track-event', rateLimit(60, 60, (c) => `track_event_${get
       return c.json({ success: false, message: 'Identitas toko mitra tidak valid' }, 400)
     }
 
-    // 4. Verifikasi integritas seller_id di tabel users untuk mencegah Foreign Key constraint error
-    const validSeller = await c.env.DB.prepare('SELECT id FROM users WHERE id = ? LIMIT 1').bind(sellerId).first()
-    if (!validSeller) {
-      return c.json({ success: false, message: 'Toko mitra tidak ditemukan' }, 404)
+    // 4. Verifikasi integritas seller_id dengan caching KV (Cegah beban query berulang ke cms-db)
+    const sellerKvKey = `valid_seller:${sellerId}`
+    let isSellerValid = false
+    try {
+      const cached = await c.env.KV.get(sellerKvKey)
+      if (cached === '1') {
+        isSellerValid = true
+      }
+    } catch {}
+
+    if (!isSellerValid) {
+      const validSeller = await c.env.DB.prepare('SELECT id FROM users WHERE id = ? LIMIT 1').bind(sellerId).first()
+      if (!validSeller) {
+        return c.json({ success: false, message: 'Toko mitra tidak ditemukan' }, 404)
+      }
+      isSellerValid = true
+      c.executionCtx.waitUntil(c.env.KV.put(sellerKvKey, '1', { expirationTtl: 3600 }).catch(() => {}))
     }
 
     const eventType = body.event_type || 'product_view'
@@ -471,29 +518,33 @@ products.post('/public/track-event', rateLimit(60, 60, (c) => `track_event_${get
     const date = new Date().toISOString().slice(0, 10)
     const rowId = `${sellerId}:${productId || 'store'}:${date}:${eventType}:${source}:${deviceType}`
 
-    // Eksekusi transaksi atomik via batch D1 untuk mencegah inkonsistensi data & memangkas latensi round-trip
-    const batchStatements = [
-      c.env.DB.prepare(`
-        INSERT INTO store_daily_analytics (
-          id, seller_id, product_id, date, event_type, source, device_type, count, updated_at
-        ) VALUES (
-          ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP
-        )
-        ON CONFLICT(seller_id, product_id, date, event_type, source, device_type)
-        DO UPDATE SET count = count + 1, updated_at = CURRENT_TIMESTAMP
-      `).bind(rowId, sellerId, productId || '', date, eventType, source, deviceType)
-    ]
-
-    // Jika product_view, gabungkan update agregat view_count dalam batch yang sama (100% atomik)
-    if (eventType === 'product_view' && productId) {
-      batchStatements.push(
-        c.env.DB.prepare(`
-          UPDATE products SET view_count = COALESCE(view_count, 0) + 1 WHERE id = ?
-        `).bind(productId)
+    const analyticsStmtSql = `
+      INSERT INTO store_daily_analytics (
+        id, seller_id, product_id, date, event_type, source, device_type, count, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP
       )
-    }
+      ON CONFLICT(seller_id, product_id, date, event_type, source, device_type)
+      DO UPDATE SET count = count + 1, updated_at = CURRENT_TIMESTAMP
+    `
+    const analyticsParams = [rowId, sellerId, productId || '', date, eventType, source, deviceType]
 
-    await c.env.DB.batch(batchStatements)
+    const analyticsDb = c.env.DB_ANALYTICS || c.env.DB
+    const writeAnalyticsPromise = analyticsDb.prepare(analyticsStmtSql)
+      .bind(...analyticsParams)
+      .run()
+      .catch((analyticsErr) => {
+        console.error('[DB_ANALYTICS Write Error]:', analyticsErr)
+      })
+
+    const updateProductViewPromise = (eventType === 'product_view' && productId)
+      ? getProductsDb(c.env).prepare(`UPDATE products SET view_count = COALESCE(view_count, 0) + 1 WHERE id = ?`)
+          .bind(productId)
+          .run()
+          .catch((pvErr) => console.warn('[Product View Count Update Warning]:', pvErr))
+      : Promise.resolve()
+
+    await Promise.all([writeAnalyticsPromise, updateProductViewPromise])
 
     return c.json({ success: true, message: 'Event berhasil dicatat' })
   } catch (err) {
@@ -525,25 +576,22 @@ products.post('/internal/:id/download', rateLimit(5000, 60, 'internal_download')
       throw new HTTPException(403, { message: 'Token valid tapi TIDAK untuk produk ini.' })
     }
 
-    const product = await c.env.DB.prepare('SELECT file_r2_key, status FROM products WHERE id = ?').bind(targetId).first<{ file_r2_key: string | null; status: string }>()
-    if (!product || !product.file_r2_key) {
-      throw new HTTPException(404, { message: 'File produk tidak ditemukan.' })
-    }
+    const product = await getProductsDb(c.env).prepare('SELECT file_r2_key, status FROM products WHERE id = ?').bind(targetId).first<{ file_r2_key: string | null; status: string }>()
 
-    let fileKeyToServe = product.file_r2_key
+    let fileKeyToServe = product?.file_r2_key || null
 
     // PROTEKSI HAK UNDUH PEMBELI:
     // Cek apakah pembeli memiliki catatan snapshot transaksi (purchased_file_r2_key)
     if (payload.user_id) {
       try {
-        const userTx = await c.env.DB.prepare(
+        const userTx = await getTransactionsDb(c.env).prepare(
           'SELECT purchased_file_r2_key FROM sale_transactions WHERE product_id = ? AND buyer_hub_id = ? ORDER BY paid_at DESC LIMIT 1'
         ).bind(targetId, payload.user_id).first<{ purchased_file_r2_key: string | null }>()
 
         // Jika produk sedang dalam kurasi ulang (pending_review/needs_revision/rejected) atau berkas aktif kosong/berbeda,
         // dan pembeli memiliki berkas sah yang dibeli sebelumnya di R2, sajikan berkas yang sah tersebut!
         if (userTx?.purchased_file_r2_key) {
-          if (product.status !== 'published' || !fileKeyToServe) {
+          if (!product || product.status !== 'published' || !fileKeyToServe) {
             fileKeyToServe = userTx.purchased_file_r2_key
           }
         }
@@ -552,8 +600,12 @@ products.post('/internal/:id/download', rateLimit(5000, 60, 'internal_download')
       }
     }
 
+    if (!fileKeyToServe) {
+      throw new HTTPException(404, { message: 'File produk tidak ditemukan di server.' })
+    }
+
     let object = await c.env.R2.get(fileKeyToServe as string)
-    if (!object && fileKeyToServe !== product.file_r2_key && product.file_r2_key) {
+    if (!object && product?.file_r2_key && fileKeyToServe !== product.file_r2_key) {
       object = await c.env.R2.get(product.file_r2_key as string)
       fileKeyToServe = product.file_r2_key
     }
@@ -589,12 +641,13 @@ products.get('/internal/:id/price', rateLimit(500, 60, 'internal_price'), async 
     throw new HTTPException(401, { message: 'Akses ditolak. Token tidak ditemukan atau kunci publik tidak dikonfigurasi.' })
   }
 
+  let pricePayload: { type?: string; product_id?: string; account_id?: string } | null = null
   try {
-    const payload = await verify(token, c.env.HUB_PUBLIC_KEY, 'RS256') as { type?: string; product_id?: string }
-    if (payload.type !== 'price_check') {
+    pricePayload = await verify(token, c.env.HUB_PUBLIC_KEY, 'RS256') as { type?: string; product_id?: string; account_id?: string }
+    if (pricePayload.type !== 'price_check') {
       throw new HTTPException(403, { message: 'Token valid tapi BUKAN untuk pengecekan harga.' })
     }
-    if (payload.product_id !== targetId) {
+    if (pricePayload.product_id !== targetId) {
       throw new HTTPException(403, { message: 'Token pengecekan harga tidak sesuai dengan produk ini.' })
     }
   } catch (e: any) {
@@ -602,12 +655,19 @@ products.get('/internal/:id/price', rateLimit(500, 60, 'internal_price'), async 
     throw new HTTPException(401, { message: 'Akses ditolak. Token tidak valid.' })
   }
 
-  const product = await c.env.DB.prepare(`
-    SELECT p.id, p.price, p.status, p.title, u.is_active, u.seller_status, u.id as author_id
+  const productRow = await getProductsDb(c.env).prepare(`
+    SELECT p.id, p.price, p.status, p.title, p.author_id
     FROM products p
-    JOIN users u ON p.author_id = u.id
     WHERE p.id = ?
-  `).bind(targetId).first<{ id: string; price: number; status: string; title: string; is_active: number; seller_status: string | null; author_id: string }>()
+  `).bind(targetId).first<{ id: string; price: number; status: string; title: string; author_id: string | null }>()
+
+  const sellerRow = productRow?.author_id
+    ? await c.env.DB.prepare('SELECT id, is_active, seller_status FROM users WHERE id = ?').bind(productRow.author_id).first<{ id: string; is_active: number; seller_status: string | null }>()
+    : null
+
+  const product = (productRow && sellerRow)
+    ? { id: productRow.id, price: productRow.price, status: productRow.status, title: productRow.title, is_active: sellerRow.is_active, seller_status: sellerRow.seller_status, author_id: sellerRow.id }
+    : null
 
   if (!product) {
     throw new HTTPException(404, { message: 'Produk tidak ditemukan.' })
@@ -618,6 +678,10 @@ products.get('/internal/:id/price', rateLimit(500, 60, 'internal_price'), async 
   if (product.is_active !== 1 || (product.author_id !== 'super_admin' && product.seller_status !== 'approved')) {
     throw new HTTPException(400, { message: 'Penjual produk ini sedang tidak aktif. Transaksi pembelian tidak dapat diproses.' })
   }
+  // Mencegah seller membeli produk karyanya sendiri (Anti-Manipulasi Rating & Transaksi)
+  if (pricePayload?.account_id && product.author_id === pricePayload.account_id) {
+    throw new HTTPException(400, { message: 'Anda adalah pemilik produk ini. Anda tidak dapat membeli produk karya Anda sendiri.' })
+  }
 
   // ─── PRICE LOCK TOKEN ────────────────────────────────────────────
   // Terbitkan token pendek yang mengunci harga ini.
@@ -625,10 +689,10 @@ products.get('/internal/:id/price', rateLimit(500, 60, 'internal_price'), async 
   // Ini mencegah race condition: jika harga berubah setelah price_check,
   // CMS akan menolak sale karena token tidak cocok dengan harga baru.
   //
-  // TTL HARUS ≥ Midtrans payment expiry (60 menit) + buffer retry (30 menit)
-  // Jika TTL lebih pendek dari payment expiry, user yang bayar setelah token expired
-  // akan kehilangan earning seller (uang masuk tapi CMS tolak sale trigger).
-  const PRICE_LOCK_TTL_SECONDS = 5400 // 90 menit
+  // TTL diselaraskan dengan batas toleransi sale trigger CMS (7 hari = 604800 detik)
+  // Ini mencegah transaksi ditolak jika webhook Midtrans mengalami antrean retry atau keterlambatan berhari-hari.
+  // Begitu transaksi sukses dicatat ke D1, token ini langsung dihapus dari KV.
+  const PRICE_LOCK_TTL_SECONDS = 604800 // 7 hari
   const priceLockId = crypto.randomUUID()
   const priceLockKey = `price_lock:${priceLockId}`
   const priceLockPayload = JSON.stringify({
@@ -704,19 +768,27 @@ products.post('/internal/:id/sale', rateLimit(500, 60, 'internal_sale'), async (
   // - Retry queue (s2s_sync_queue) bisa mencoba ulang berhari-hari jika CMS sempat down.
   // - Garis pertahanan utama terhadap waktu yang sudah lewat adalah price_lock_token (TTL 90 menit),
   //   BUKAN window paid_at ini. paid_at hanya sebagai sanity check pada timestamp yang ganjil.
-  const paidAtMs = new Date(salePayload.paid_at).getTime()
+  let paidAtMs = new Date(salePayload.paid_at).getTime()
   if (isNaN(paidAtMs)) {
     throw new HTTPException(400, { message: 'Data transaksi tidak valid: Format waktu pembayaran tidak dikenali.' })
   }
   const nowMs = Date.now()
   const maxFutureMs = nowMs + 5 * 60 * 1000           // toleransi 5 menit ke depan (clock skew)
   const maxPastMs   = nowMs - 7 * 24 * 60 * 60 * 1000 // 7 hari ke belakang (cukup untuk retry queue)
+
+  // Tangani kemungkinan deviasi zona waktu (misal waktu Midtrans WIB dikirim tanpa offset sehingga terbaca +7 jam)
   if (paidAtMs > maxFutureMs) {
-    throw new HTTPException(400, { message: 'Data transaksi tidak valid: Waktu pembayaran tidak boleh di masa depan.' })
+    if (paidAtMs <= nowMs + 8 * 60 * 60 * 1000) {
+      paidAtMs = nowMs
+    } else {
+      throw new HTTPException(400, { message: 'Data transaksi tidak valid: Waktu pembayaran tidak boleh di masa depan.' })
+    }
   }
   if (paidAtMs < maxPastMs) {
     throw new HTTPException(400, { message: 'Data transaksi tidak dapat diproses: Waktu pembayaran sudah terlalu lama. Hubungi administrator.' })
   }
+  // Normalisasi waktu kanonikal UTC 'YYYY-MM-DD HH:MM:SS' untuk perbandingan presisi mutlak tanpa selisih zona waktu
+  const canonicalPaidAt = new Date(paidAtMs).toISOString().replace('T', ' ').slice(0, 19)
   // ─────────────────────────────────────────────────────────────────
 
   // ─── IDEMPOTENCY CHECK (Database + KV) ───────────────────────────
@@ -728,7 +800,9 @@ products.post('/internal/:id/sale', rateLimit(500, 60, 'internal_sale'), async (
   }
 
   // Double-check langsung ke database D1 untuk memastikan konsistensi kuat
-  const existingSale = await c.env.DB.prepare(
+  const dbTransactions = getTransactionsDb(c.env)
+  const dbProducts = getProductsDb(c.env)
+  const existingSale = await dbTransactions.prepare(
     'SELECT id FROM sale_transactions WHERE hub_transaction_id = ?'
   ).bind(salePayload.hub_transaction_id).first()
   if (existingSale) {
@@ -747,19 +821,36 @@ products.post('/internal/:id/sale', rateLimit(500, 60, 'internal_sale'), async (
   let priceLock: { product_id: string; price: number; locked_at: string }
 
   if (!priceLockRaw) {
-    // Fallback Anti-Desinkronisasi: Jika token di KV sudah kedaluwarsa (misal pembeli transfer VA/QRIS setelah batas waktu token),
-    // cek harga produk saat ini di database. Jika harga belum pernah berubah dan cocok dengan gross_amount yang dibayar pembeli,
-    // izinkan pencatatan penjualan agar hak bagi hasil seller tidak hilang.
-    const currentProd = await c.env.DB.prepare('SELECT price FROM products WHERE id = ?').bind(targetId).first<{ price: number }>()
+    // Fallback Anti-Desinkronisasi: Jika token di KV tidak ditemukan atau ter-evict (misal webhook tertunda lama),
+    // 1. Cek apakah harga produk saat ini di database cocok dengan gross_amount yang dibayar pembeli
+    const currentProd = await dbProducts.prepare('SELECT price FROM products WHERE id = ?').bind(targetId).first<{ price: number }>()
     if (currentProd && currentProd.price === salePayload.gross_amount) {
-      console.warn(`[Price Lock Fallback] Token ${salePayload.price_lock_token} kedaluwarsa di KV, namun harga produk ${targetId} cocok (Rp ${currentProd.price}). Melanjutkan pencatatan penjualan.`);
+      console.warn(`[Price Lock Fallback] Token ${salePayload.price_lock_token} tidak ditemukan di KV, namun harga produk ${targetId} saat ini cocok (Rp ${currentProd.price}). Melanjutkan pencatatan penjualan.`);
       priceLock = {
         product_id: targetId,
         price: currentProd.price,
-        locked_at: salePayload.paid_at || new Date().toISOString()
+        locked_at: canonicalPaidAt
       }
     } else {
-      throw new HTTPException(410, { message: 'Sesi checkout telah kedaluwarsa atau harga produk telah berubah. Silakan mulai proses pembelian kembali.' })
+      // 2. Cek apakah nominal yang dibayar pembeli sah tercatat di riwayat perubahan harga produk (product_price_history)
+      // pada atau sebelum waktu transaksi dibayar (canonicalPaidAt). Ini melindungi seller & buyer jika seller mengubah harga
+      // sementara transaksi webhook Midtrans tertunda di antrean retry.
+      const historicalPrice = await dbProducts.prepare(`
+        SELECT price, effective_at FROM product_price_history
+        WHERE product_id = ? AND price = ? AND datetime(effective_at) <= datetime(?)
+        ORDER BY effective_at DESC LIMIT 1
+      `).bind(targetId, salePayload.gross_amount, canonicalPaidAt).first<{ price: number; effective_at: string }>()
+
+      if (historicalPrice) {
+        console.warn(`[Price Lock Fallback] Token ${salePayload.price_lock_token} tidak ditemukan di KV, namun nominal Rp ${historicalPrice.price} sah tercatat di riwayat harga produk ${targetId} (berlaku sejak ${historicalPrice.effective_at}). Melanjutkan pencatatan penjualan.`);
+        priceLock = {
+          product_id: targetId,
+          price: historicalPrice.price,
+          locked_at: historicalPrice.effective_at
+        }
+      } else {
+        throw new HTTPException(410, { message: 'Sesi checkout telah kedaluwarsa atau nominal pembayaran tidak sesuai dengan riwayat harga produk yang sah.' })
+      }
     }
   } else {
     try {
@@ -781,13 +872,8 @@ products.post('/internal/:id/sale', rateLimit(500, 60, 'internal_sale'), async (
     }
   }
 
-  // ─── TANDAI IDEMPOTENCY (setelah validasi berhasil) ───────────────
-  // TTL 72 jam — cukup untuk mendeteksi retry dari Hub dalam window yang wajar
-  await c.env.KV.put(idempotencyKey, '1', { expirationTtl: 259200 })
-  // ─────────────────────────────────────────────────────────────────
-
   // Ambil data produk termasuk pemilik (seller) dan file_r2_key saat ini
-  const product = await c.env.DB.prepare(
+  const product = await dbProducts.prepare(
     'SELECT id, author_id, price, file_r2_key FROM products WHERE id = ?'
   ).bind(targetId).first<{ id: string; author_id: string; price: number; file_r2_key: string | null }>()
 
@@ -801,28 +887,82 @@ products.post('/internal/:id/sale', rateLimit(500, 60, 'internal_sale'), async (
   // Cari snapshot riwayat harga yang berlaku saat price_lock dibuat
   // Ini menjamin audit trail: transaksi ini mengacu ke harga BERAPA yang berlaku
   const priceLockLockedAt = priceLock.locked_at
-  const priceHistory = await c.env.DB.prepare(`
+  const priceHistory = await dbProducts.prepare(`
     SELECT id FROM product_price_history
     WHERE product_id = ? AND price = ? AND effective_at <= ?
     ORDER BY effective_at DESC LIMIT 1
   `).bind(targetId, grossAmount, priceLockLockedAt).first<{ id: string }>()
 
-  // Ambil konfigurasi fee yang berlaku saat transaksi terjadi (paid_at, bukan sekarang)
-  const feeConfig = await c.env.DB.prepare(`
+  // 1. Cek apakah ada konfigurasi komisi khusus (promo/override) yang aktif untuk seller pada saat transaksi sah (paid_at)
+  let activeOverride: {
+    id: string;
+    fee_bps: number;
+    min_fee: number | null;
+    max_fee: number | null;
+  } | null = null
+
+  try {
+    activeOverride = await dbTransactions.prepare(`
+      SELECT id, fee_bps, min_fee, max_fee FROM seller_fee_overrides
+      WHERE seller_id = ?
+        AND status = 'active'
+        AND (valid_from IS NULL OR datetime(valid_from) <= datetime(?))
+        AND (valid_until IS NULL OR datetime(valid_until) >= datetime(?))
+      ORDER BY created_at DESC LIMIT 1
+    `).bind(product.author_id, canonicalPaidAt, canonicalPaidAt).first<{
+      id: string;
+      fee_bps: number;
+      min_fee: number | null;
+      max_fee: number | null;
+    }>()
+  } catch (overrideErr: any) {
+    // Hanya fallback ke null jika tabel memang belum dimigrasi di environment lokal/test
+    if (String(overrideErr?.message || '').toLowerCase().includes('no such table')) {
+      activeOverride = null
+    } else {
+      console.error('[Sale Fee Override Error] Gagal memverifikasi komisi khusus:', overrideErr)
+      throw new HTTPException(500, { message: 'Terjadi kendala saat memverifikasi skema komisi penjualan. Silakan coba beberapa saat lagi.' })
+    }
+  }
+
+  // 2. Ambil konfigurasi fee global yang berlaku saat transaksi terjadi (canonicalPaidAt UTC, bukan sekarang)
+  const feeConfig = await dbTransactions.prepare(`
     SELECT id, fee_bps, min_fee, max_fee FROM admin_fee_config
     WHERE datetime(effective_from) <= datetime(?)
     ORDER BY effective_from DESC LIMIT 1
-  `).bind(salePayload.paid_at).first<{ id: string; fee_bps: number; min_fee: number | null; max_fee: number | null }>()
+  `).bind(canonicalPaidAt).first<{ id: string; fee_bps: number; min_fee: number | null; max_fee: number | null }>()
 
-  // Kalkulasi potongan admin (default 1500 bps = 15% jika konfigurasi tidak ditemukan)
-  const feeBps = typeof feeConfig?.fee_bps === 'number' ? feeConfig.fee_bps : 1500
+  let feeBps = 1500
+  let feeOverrideId: string | null = null
+  let feeConfigId: string | null = null
+  let minFee: number | null = null
+  let maxFee: number | null = null
+
+  if (activeOverride) {
+    feeOverrideId = activeOverride.id
+    feeBps = typeof activeOverride.fee_bps === 'number' ? activeOverride.fee_bps : 0
+    minFee = activeOverride.min_fee ?? null
+    maxFee = activeOverride.max_fee ?? null
+  } else {
+    feeConfigId = feeConfig?.id ?? null
+    feeBps = typeof feeConfig?.fee_bps === 'number' ? feeConfig.fee_bps : 1500
+    minFee = feeConfig?.min_fee ?? null
+    maxFee = feeConfig?.max_fee ?? null
+  }
+
+  // Kalkulasi potongan admin (Integer-safe tanpa deviasi floating-point)
   let adminFee = Math.floor((grossAmount * feeBps) / 10000)
 
-  if (feeConfig?.min_fee != null && adminFee < feeConfig.min_fee) {
-    adminFee = feeConfig.min_fee
-  }
-  if (feeConfig?.max_fee != null && adminFee > feeConfig.max_fee) {
-    adminFee = feeConfig.max_fee
+  if (feeBps > 0) {
+    if (minFee != null && adminFee < minFee) {
+      adminFee = minFee
+    }
+    if (maxFee != null && adminFee > maxFee) {
+      adminFee = maxFee
+    }
+  } else {
+    // 0% komisi platform = Rp 0 mutlak
+    adminFee = 0
   }
   // Fee tidak pernah boleh melebihi gross
   adminFee = Math.min(adminFee, grossAmount)
@@ -841,31 +981,47 @@ products.post('/internal/:id/sale', rateLimit(500, 60, 'internal_sale'), async (
   const purchasedFileKey = product.file_r2_key || null
 
   try {
-    await c.env.DB.batch([
-      c.env.DB.prepare(`
+    await dbTransactions.batch([
+      dbTransactions.prepare(`
         INSERT INTO sale_transactions (
           id, product_id, seller_id,
           price_history_id, gross_amount,
-          fee_config_id, applied_fee_bps, admin_fee_amount, seller_net_amount,
+          fee_config_id, fee_override_id, applied_fee_bps, admin_fee_amount, seller_net_amount,
           hub_transaction_id, buyer_hub_id, status, paid_at,
           hold_until, dispute_status, payment_method, purchased_file_r2_key
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'settled', ?, datetime(?, '+5 days'), 'none', ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'settled', ?, datetime(?, '+5 days'), 'none', ?, ?)
       `).bind(
         transactionId, targetId, product.author_id,
         priceHistory?.id ?? null, grossAmount,
-        feeConfig?.id ?? null, feeBps, adminFee, sellerNetAmount,
-        salePayload.hub_transaction_id, salePayload.buyer_hub_id ?? null, salePayload.paid_at,
-        salePayload.paid_at, paymentMethod, purchasedFileKey
-      ),
-      c.env.DB.prepare(
-        'UPDATE products SET sales_count = COALESCE(sales_count, 0) + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-      ).bind(targetId)
+        feeConfigId, feeOverrideId, feeBps, adminFee, sellerNetAmount,
+        salePayload.hub_transaction_id, salePayload.buyer_hub_id ?? null, canonicalPaidAt,
+        canonicalPaidAt, paymentMethod, purchasedFileKey
+      )
     ])
   } catch (err: any) {
-    // Fallback jika kolom purchased_file_r2_key belum selesai dieksekusi di skema D1
-    if (err?.message?.includes('no such column') || err?.message?.includes('purchased_file_r2_key')) {
-      await c.env.DB.batch([
-        c.env.DB.prepare(`
+    // Fallback jika kolom fee_override_id atau purchased_file_r2_key belum dieksekusi di skema D1
+    try {
+      await dbTransactions.batch([
+        dbTransactions.prepare(`
+          INSERT INTO sale_transactions (
+            id, product_id, seller_id,
+            price_history_id, gross_amount,
+            fee_config_id, applied_fee_bps, admin_fee_amount, seller_net_amount,
+            hub_transaction_id, buyer_hub_id, status, paid_at,
+            hold_until, dispute_status, payment_method, purchased_file_r2_key
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'settled', ?, datetime(?, '+5 days'), 'none', ?, ?)
+        `).bind(
+          transactionId, targetId, product.author_id,
+          priceHistory?.id ?? null, grossAmount,
+          feeConfigId, feeBps, adminFee, sellerNetAmount,
+          salePayload.hub_transaction_id, salePayload.buyer_hub_id ?? null, canonicalPaidAt,
+          canonicalPaidAt, paymentMethod, purchasedFileKey
+        )
+      ])
+    } catch {
+      // Fallback minimum tanpa purchased_file_r2_key dan fee_override_id
+      await dbTransactions.batch([
+        dbTransactions.prepare(`
           INSERT INTO sale_transactions (
             id, product_id, seller_id,
             price_history_id, gross_amount,
@@ -876,22 +1032,31 @@ products.post('/internal/:id/sale', rateLimit(500, 60, 'internal_sale'), async (
         `).bind(
           transactionId, targetId, product.author_id,
           priceHistory?.id ?? null, grossAmount,
-          feeConfig?.id ?? null, feeBps, adminFee, sellerNetAmount,
-          salePayload.hub_transaction_id, salePayload.buyer_hub_id ?? null, salePayload.paid_at,
-          salePayload.paid_at, paymentMethod
-        ),
-        c.env.DB.prepare(
-          'UPDATE products SET sales_count = COALESCE(sales_count, 0) + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-        ).bind(targetId)
+          feeConfigId, feeBps, adminFee, sellerNetAmount,
+          salePayload.hub_transaction_id, salePayload.buyer_hub_id ?? null, canonicalPaidAt,
+          canonicalPaidAt, paymentMethod
+        )
       ])
-    } else {
-      throw err
     }
   }
   
-  // Hapus price lock token hanya setelah transaksi berhasil disimpan ke database D1
-  await c.env.KV.delete(priceLockKey)
+  // Perbarui agregat sales_count di basis data katalog produk. Ledger di basis data utama adalah
+  // sumber kebenaran; kegagalan di sini tidak boleh menggagalkan transaksi yang sudah tercatat.
+  try {
+    await getProductsDb(c.env).prepare(
+      'UPDATE products SET sales_count = COALESCE(sales_count, 0) + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+    ).bind(targetId).run()
+  } catch (countErr) {
+    console.error('[Sale] Gagal memperbarui agregat sales_count produk:', countErr)
+  }
   
+  // ─── TANDAI IDEMPOTENCY & CLEANUP (Hanya setelah DB batch commit sukses) ───
+  // TTL 72 jam — mendeteksi retry dari Hub secara konsisten tanpa false positive
+  await Promise.allSettled([
+    c.env.KV.put(idempotencyKey, '1', { expirationTtl: 259200 }),
+    c.env.KV.delete(priceLockKey)
+  ])
+
   return c.json({ message: 'Transaksi berhasil diproses.' })
 })
 
@@ -908,11 +1073,11 @@ products.get('/public/:slug/reviews', async (c) => {
   }
 
   // Get productId
-  const product = await c.env.DB.prepare('SELECT id FROM products WHERE slug = ?').bind(slug).first<{ id: string }>();
+  const product = await getProductsDb(c.env).prepare('SELECT id FROM products WHERE slug = ?').bind(slug).first<{ id: string }>();
   if (!product) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' });
 
   // Get reviews (Dibatasi 50 terbaru untuk mencegah memory crash)
-  const reviews = await c.env.DB.prepare(`
+  const reviews = await getProductsDb(c.env).prepare(`
     SELECT r.id, r.rating, r.comment, r.created_at, r.user_id 
     FROM product_reviews r
     WHERE r.product_id = ?
@@ -951,9 +1116,10 @@ products.post('/internal-reviews', rateLimit(500, 60, 'internal_reviews'), async
 
   const reviewId = crypto.randomUUID();
   try {
+    const dbProducts = getProductsDb(c.env)
     // Gunakan batch agar Insert/Update dan Update Aggregate bersifat Atomik
-    await c.env.DB.batch([
-      c.env.DB.prepare(`
+    await dbProducts.batch([
+      dbProducts.prepare(`
         INSERT INTO product_reviews (id, product_id, user_id, rating, comment)
         VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(product_id, user_id) DO UPDATE SET 
@@ -961,7 +1127,7 @@ products.post('/internal-reviews', rateLimit(500, 60, 'internal_reviews'), async
           comment = excluded.comment,
           created_at = CURRENT_TIMESTAMP
       `).bind(reviewId, productId, accountId, rating, safeComment),
-      c.env.DB.prepare(`
+      dbProducts.prepare(`
         UPDATE products 
         SET total_reviews = (SELECT COUNT(*) FROM product_reviews WHERE product_id = ?),
             average_rating = (SELECT AVG(rating) FROM product_reviews WHERE product_id = ?)
@@ -969,7 +1135,7 @@ products.post('/internal-reviews', rateLimit(500, 60, 'internal_reviews'), async
       `).bind(productId, productId, productId)
     ]);
     
-    const prod = await c.env.DB.prepare('SELECT slug FROM products WHERE id = ?').bind(productId).first<{ slug: string }>();
+    const prod = await dbProducts.prepare('SELECT slug FROM products WHERE id = ?').bind(productId).first<{ slug: string }>();
     c.executionCtx.waitUntil(invalidateProductCaches(c.env.KV, prod?.slug));
     return c.json({ success: true, id: reviewId });
   } catch (err: any) {
@@ -990,7 +1156,7 @@ products.get('/internal-reviews/my', rateLimit(500, 60, 'internal_reviews_my'), 
     throw new HTTPException(400, { message: 'Missing parameters' });
   }
 
-  const review = await c.env.DB.prepare(`
+  const review = await getProductsDb(c.env).prepare(`
     SELECT id, rating, comment, created_at 
     FROM product_reviews 
     WHERE product_id = ? AND user_id = ?
@@ -1016,8 +1182,9 @@ products.post('/internal/order/complete', rateLimit(200, 60, 'internal_order_com
   }
 
   const { hub_transaction_id, buyer_hub_id } = c.req.valid('json')
+  const dbTransactions = getTransactionsDb(c.env)
 
-  const sale = await c.env.DB.prepare(`
+  const sale = await dbTransactions.prepare(`
     SELECT id, seller_id, product_id, gross_amount, seller_net_amount, status, payout_status, hold_until, dispute_status, buyer_hub_id
     FROM sale_transactions
     WHERE hub_transaction_id = ?
@@ -1063,7 +1230,7 @@ products.post('/internal/order/complete', rateLimit(200, 60, 'internal_order_com
   }
 
   // Cek apakah waktu hold_until sudah lewat secara database (Idempoten)
-  const isAlreadyCleared = await c.env.DB.prepare(`
+  const isAlreadyCleared = await dbTransactions.prepare(`
     SELECT 1 FROM sale_transactions
     WHERE id = ? AND datetime('now') >= datetime(COALESCE(hold_until, 'now'))
   `).bind(sale.id).first()
@@ -1079,7 +1246,7 @@ products.post('/internal/order/complete', rateLimit(200, 60, 'internal_order_com
   }
 
   // Rilis saldo seketika: set hold_until ke datetime('now')
-  await c.env.DB.prepare(`
+  await dbTransactions.prepare(`
     UPDATE sale_transactions
     SET hold_until = datetime('now')
     WHERE id = ?
@@ -1114,8 +1281,9 @@ products.post('/internal/order/complaint', rateLimit(100, 60, 'internal_order_co
   }
 
   const body = c.req.valid('json')
+  const dbTransactions = getTransactionsDb(c.env)
 
-  const sale = await c.env.DB.prepare(`
+  const sale = await dbTransactions.prepare(`
     SELECT id, seller_id, product_id, gross_amount, seller_net_amount, status, payout_status, hold_until, dispute_status, paid_at, buyer_hub_id, withdrawal_request_id
     FROM sale_transactions
     WHERE hub_transaction_id = ?
@@ -1154,7 +1322,7 @@ products.post('/internal/order/complaint', rateLimit(100, 60, 'internal_order_co
 
   // Batas waktu pengajuan komplain: 3 hari kerja sejak pembayaran (S&K Pasal 5 Ayat 2)
   // Gunakan toleransi 5 hari kalender (+5 days) di database untuk mengakomodasi 3 hari kerja + akhir pekan
-  const isBeyondWindow = await c.env.DB.prepare(`
+  const isBeyondWindow = await dbTransactions.prepare(`
     SELECT 1 FROM sale_transactions
     WHERE id = ? AND datetime('now') > datetime(paid_at, '+5 days')
   `).bind(sale.id).first()
@@ -1164,7 +1332,7 @@ products.post('/internal/order/complaint', rateLimit(100, 60, 'internal_order_co
   }
 
   // Cek apakah ada komplain aktif yang belum selesai
-  const existingComplaint = await c.env.DB.prepare(`
+  const existingComplaint = await dbTransactions.prepare(`
     SELECT id, status FROM order_complaints
     WHERE transaction_id = ? AND status IN ('open', 'seller_replied', 'under_review')
   `).bind(sale.id).first<{ id: string; status: string }>()
@@ -1186,7 +1354,7 @@ products.post('/internal/order/complaint', rateLimit(100, 60, 'internal_order_co
   // Jika transaksi ini kebetulan sedang berada dalam antrean penarikan (withdrawal_request_id),
   // kurangi amount penarikan dan lepaskan ikatan transaksi agar admin tidak mentransfer dana yang disengketakan.
   const batchStatements = [
-    c.env.DB.prepare(`
+    dbTransactions.prepare(`
       INSERT INTO order_complaints (
         id, transaction_id, hub_transaction_id, buyer_hub_id,
         seller_id, product_id, category, reason, evidence_urls, status
@@ -1195,7 +1363,7 @@ products.post('/internal/order/complaint', rateLimit(100, 60, 'internal_order_co
       complaintId, sale.id, body.hub_transaction_id, body.buyer_hub_id,
       sale.seller_id, sale.product_id, body.category, safeReason, evidenceJson
     ),
-    c.env.DB.prepare(`
+    dbTransactions.prepare(`
       UPDATE sale_transactions
       SET dispute_status = 'complained', withdrawal_request_id = NULL
       WHERE id = ?
@@ -1204,7 +1372,7 @@ products.post('/internal/order/complaint', rateLimit(100, 60, 'internal_order_co
 
   if (sale.withdrawal_request_id) {
     batchStatements.push(
-      c.env.DB.prepare(`
+      dbTransactions.prepare(`
         UPDATE withdrawal_requests
         SET amount = MAX(0, amount - ?)
         WHERE id = ? AND status = 'pending'
@@ -1212,7 +1380,7 @@ products.post('/internal/order/complaint', rateLimit(100, 60, 'internal_order_co
     )
   }
 
-  await c.env.DB.batch(batchStatements)
+  await dbTransactions.batch(batchStatements)
 
   return c.json({
     success: true,
@@ -1236,8 +1404,9 @@ products.post('/internal/order/complaint/resolve', rateLimit(100, 60, 'internal_
   }
 
   const { hub_transaction_id, action, admin_notes } = c.req.valid('json')
+  const dbTransactions = getTransactionsDb(c.env)
 
-  const sale = await c.env.DB.prepare(`
+  const sale = await dbTransactions.prepare(`
     SELECT id, seller_id, product_id, status, payout_status, dispute_status, withdrawal_request_id, seller_net_amount
     FROM sale_transactions
     WHERE hub_transaction_id = ?
@@ -1257,7 +1426,7 @@ products.post('/internal/order/complaint/resolve', rateLimit(100, 60, 'internal_
   }
 
   // Cari komplain terkait transaksi ini
-  const complaint = await c.env.DB.prepare(`
+  const complaint = await dbTransactions.prepare(`
     SELECT id, status FROM order_complaints
     WHERE transaction_id = ?
     ORDER BY created_at DESC LIMIT 1
@@ -1273,21 +1442,16 @@ products.post('/internal/order/complaint/resolve', rateLimit(100, 60, 'internal_
     }
 
     const batchStatements = [
-      c.env.DB.prepare(`
+      dbTransactions.prepare(`
         UPDATE sale_transactions
         SET status = 'refunded', dispute_status = 'refunded', withdrawal_request_id = NULL
         WHERE id = ?
-      `).bind(sale.id),
-      c.env.DB.prepare(`
-        UPDATE products
-        SET sales_count = MAX(0, COALESCE(sales_count, 0) - 1), updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).bind(sale.product_id)
+      `).bind(sale.id)
     ]
 
     if (complaint) {
       batchStatements.push(
-        c.env.DB.prepare(`
+        dbTransactions.prepare(`
           UPDATE order_complaints
           SET status = 'resolved_refunded', admin_notes = ?, resolved_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
           WHERE id = ?
@@ -1297,7 +1461,7 @@ products.post('/internal/order/complaint/resolve', rateLimit(100, 60, 'internal_
 
     if (sale.withdrawal_request_id) {
       batchStatements.push(
-        c.env.DB.prepare(`
+        dbTransactions.prepare(`
           UPDATE withdrawal_requests
           SET amount = MAX(0, amount - ?)
           WHERE id = ? AND status = 'pending'
@@ -1305,7 +1469,18 @@ products.post('/internal/order/complaint/resolve', rateLimit(100, 60, 'internal_
       )
     }
 
-    await c.env.DB.batch(batchStatements)
+    await dbTransactions.batch(batchStatements)
+
+    // Koreksi agregat sales_count di basis data katalog (best-effort; ledger adalah sumber kebenaran)
+    try {
+      await getProductsDb(c.env).prepare(`
+        UPDATE products
+        SET sales_count = MAX(0, COALESCE(sales_count, 0) - 1), updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).bind(sale.product_id).run()
+    } catch (countErr) {
+      console.error('[Refund] Gagal mengoreksi agregat sales_count produk:', countErr)
+    }
 
     return c.json({
       success: true,
@@ -1316,7 +1491,7 @@ products.post('/internal/order/complaint/resolve', rateLimit(100, 60, 'internal_
   } else {
     // Action: 'release' (Tolak komplain & rilis dana ke Saldo Aktif seller)
     const batchStatements = [
-      c.env.DB.prepare(`
+      dbTransactions.prepare(`
         UPDATE sale_transactions
         SET dispute_status = 'resolved', hold_until = datetime('now')
         WHERE id = ?
@@ -1325,7 +1500,7 @@ products.post('/internal/order/complaint/resolve', rateLimit(100, 60, 'internal_
 
     if (complaint) {
       batchStatements.push(
-        c.env.DB.prepare(`
+        dbTransactions.prepare(`
           UPDATE order_complaints
           SET status = 'resolved_rejected', admin_notes = ?, resolved_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
           WHERE id = ?
@@ -1333,7 +1508,7 @@ products.post('/internal/order/complaint/resolve', rateLimit(100, 60, 'internal_
       )
     }
 
-    await c.env.DB.batch(batchStatements)
+    await dbTransactions.batch(batchStatements)
 
     return c.json({
       success: true,
@@ -1353,25 +1528,36 @@ products.get('/internal/order/:hub_transaction_id/complaint', rateLimit(200, 60,
   }
 
   const hubTxnId = c.req.param('hub_transaction_id')
-  const complaint = await c.env.DB.prepare(`
+  const dbTransactions = getTransactionsDb(c.env)
+  const complaintRow = await dbTransactions.prepare(`
     SELECT 
-      oc.id, oc.hub_transaction_id, oc.category, oc.reason, oc.evidence_urls,
+      oc.id, oc.hub_transaction_id, oc.seller_id, oc.category, oc.reason, oc.evidence_urls,
       oc.status, oc.seller_response, oc.seller_replacement_url, oc.seller_responded_at,
       oc.admin_notes, oc.created_at, oc.resolved_at,
-      st.status as sale_status, st.dispute_status, st.hold_until, st.paid_at,
-      COALESCE(NULLIF(TRIM(u.store_name), ''), NULLIF(TRIM(u.name), ''), NULLIF(TRIM(u.store_slug), ''), 'Penjual Mitra') as seller_name
+      st.status as sale_status, st.dispute_status, st.hold_until, st.paid_at
     FROM order_complaints oc
     JOIN sale_transactions st ON oc.transaction_id = st.id
-    JOIN users u ON oc.seller_id = u.id
     WHERE oc.hub_transaction_id = ?
     ORDER BY oc.created_at DESC LIMIT 1
-  `).bind(hubTxnId).first()
+  `).bind(hubTxnId).first<Record<string, any>>()
 
-  if (!complaint) {
+  if (!complaintRow) {
     return c.json({ success: false, message: 'Data komplain tidak ditemukan di CMS.' }, 404)
   }
 
-  return c.json({ success: true, data: complaint })
+  let sellerName = 'Penjual Mitra'
+  if (complaintRow.seller_id) {
+    const sellerUser = await c.env.DB.prepare(`
+      SELECT COALESCE(NULLIF(TRIM(store_name), ''), NULLIF(TRIM(name), ''), NULLIF(TRIM(store_slug), ''), 'Penjual Mitra') as seller_name
+      FROM users WHERE id = ?
+    `).bind(complaintRow.seller_id).first<{ seller_name: string }>()
+    if (sellerUser?.seller_name) {
+      sellerName = sellerUser.seller_name
+    }
+  }
+
+  const { seller_id: _omitSellerId, ...complaintData } = complaintRow
+  return c.json({ success: true, data: { ...complaintData, seller_name: sellerName } })
 })
 
 
@@ -1438,9 +1624,9 @@ products.post('/upload-file', requirePermission('upload_media'), rateLimit(5, 60
     httpMetadata: { contentType: file.type || 'application/octet-stream' }
   })
 
-  // SECURITY HARDENING (Point #3): Simpan catatan kepemilikan file ke tabel media D1
+  // SECURITY HARDENING (Point #3): Simpan catatan kepemilikan file ke tabel media D1 (DB_MEDIA)
   const mediaId = crypto.randomUUID()
-  await c.env.DB.prepare(`
+  await getMediaDb(c.env).prepare(`
     INSERT INTO media (id, r2_key, file_name, mime_type, size_bytes, uploaded_by)
     VALUES (?, ?, ?, ?, ?, ?)
   `).bind(
@@ -1455,25 +1641,40 @@ products.post('/upload-file', requirePermission('upload_media'), rateLimit(5, 60
   return c.json({ r2_key: r2Key, name: cleanFileName, size: file.size })
 })
 
+const normalizeMediaKey = (val: unknown): string | null | undefined => {
+  if (val === undefined) return undefined
+  if (val === null || val === '') return null
+  if (typeof val !== 'string') return val as any
+  const str = val.trim()
+  if (!str) return null
+  // Jika client mengirim URL lengkap atau URL berprefix /api/media/
+  const match = str.match(/(?:https?:\/\/[^\/]+)?(?:\/api)?\/media\/([a-zA-Z0-9.\-_\/]+)/i)
+  if (match) {
+    return match[1].replace(/^\/+/, '')
+  }
+  return str.replace(/^https?:\/\/[^\/]+\/?/, '').replace(/^\/+/, '')
+}
+
 const productSchema = z.object({
   title: z.string().trim().min(1).max(255).transform(stripHtml),
   slug: z.string().trim().max(255).optional().nullable().transform(val => val ? stripHtml(val) : val),
   description: z.string().max(100000, 'Deskripsi produk maksimal 100.000 karakter').optional().nullable().transform(val => val ? sanitizeRichContent(val) : val),
   price: z.coerce.number().int().min(0, 'Harga final tidak boleh negatif'),
   original_price: z.coerce.number().int().min(0).optional().nullable(),
-  cover_image_key: z.string().regex(/^[a-zA-Z0-9.\-_\/]+$/, 'Format cover image tidak valid').refine(v => !v.includes('..'), 'Path traversal tidak diizinkan').optional().nullable(),
+  cover_image_key: z.preprocess(normalizeMediaKey, z.string().regex(/^[a-zA-Z0-9.\-_\/]+$/, 'Format cover image tidak valid').refine(v => !v.includes('..'), 'Path traversal tidak diizinkan').optional().nullable()),
   cover_image_alt: z.string().max(255).optional().nullable().transform(val => val ? stripHtml(val) : val),
-  detail_image_1_key: z.string().regex(/^[a-zA-Z0-9.\-_\/]+$/, 'Format gambar detail tidak valid').refine(v => !v.includes('..'), 'Path traversal tidak diizinkan').optional().nullable(),
+  detail_image_1_key: z.preprocess(normalizeMediaKey, z.string().regex(/^[a-zA-Z0-9.\-_\/]+$/, 'Format gambar detail tidak valid').refine(v => !v.includes('..'), 'Path traversal tidak diizinkan').optional().nullable()),
   detail_image_1_alt: z.string().max(255).optional().nullable().transform(val => val ? stripHtml(val) : val),
-  detail_image_2_key: z.string().regex(/^[a-zA-Z0-9.\-_\/]+$/, 'Format gambar detail tidak valid').refine(v => !v.includes('..'), 'Path traversal tidak diizinkan').optional().nullable(),
+  detail_image_2_key: z.preprocess(normalizeMediaKey, z.string().regex(/^[a-zA-Z0-9.\-_\/]+$/, 'Format gambar detail tidak valid').refine(v => !v.includes('..'), 'Path traversal tidak diizinkan').optional().nullable()),
   detail_image_2_alt: z.string().max(255).optional().nullable().transform(val => val ? stripHtml(val) : val),
-  detail_image_3_key: z.string().regex(/^[a-zA-Z0-9.\-_\/]+$/, 'Format gambar detail tidak valid').refine(v => !v.includes('..'), 'Path traversal tidak diizinkan').optional().nullable(),
+  detail_image_3_key: z.preprocess(normalizeMediaKey, z.string().regex(/^[a-zA-Z0-9.\-_\/]+$/, 'Format gambar detail tidak valid').refine(v => !v.includes('..'), 'Path traversal tidak diizinkan').optional().nullable()),
   detail_image_3_alt: z.string().max(255).optional().nullable().transform(val => val ? stripHtml(val) : val),
   file_r2_key: z.string().regex(/^products\/[a-zA-Z0-9.\-_]+$/, 'Format berkas produk tidak valid').optional().nullable(),
   category_id: z.string().max(100).optional().nullable(),
   meta_title: z.string().max(100, 'Meta title maksimal 100 karakter').optional().nullable().transform(val => val ? stripHtml(val) : val),
-  meta_description: z.string().max(300, 'Meta description maksimal 300 karakter').optional().nullable().transform(val => val ? stripHtml(val) : val),
+  meta_description: z.string().max(160, 'Meta description maksimal 160 karakter').optional().nullable().transform(val => val ? stripHtml(val) : val),
   status: z.enum(['draft', 'pending_review', 'published', 'needs_revision', 'rejected', 'archived']).default('draft'),
+  session_media_keys: z.array(z.preprocess(normalizeMediaKey, z.string().max(255).regex(/^[a-zA-Z0-9.\-_\/]+$/, 'Format key media tidak valid').refine(v => !v.includes('..'), 'Path traversal tidak diizinkan'))).max(50).optional()
 })
 
 products.get('/admin/all', requirePermission('view_dashboard'), async (c) => {
@@ -1485,10 +1686,15 @@ products.get('/admin/all', requirePermission('view_dashboard'), async (c) => {
   let query = `SELECT id, slug, title, ${descCol}, price, original_price, cover_image_key, cover_image_alt, detail_image_1_key, detail_image_1_alt, detail_image_2_key, detail_image_2_alt, detail_image_3_key, detail_image_3_alt, file_r2_key, status, review_notes, submitted_for_review_at, reviewed_at, created_at, category_id, meta_title, meta_description, view_count, sales_count, average_rating, total_reviews FROM products`
   const params: any[] = []
   
-  if (user.role !== 'super_admin' && !(user.permissions || []).includes('edit_any_product')) {
-    const dbSeller = await c.env.DB.prepare('SELECT seller_status, is_active FROM users WHERE id = ?').bind(user.id).first<{ seller_status: string; is_active: number }>()
-    if (!dbSeller || dbSeller.is_active === 0 || dbSeller.seller_status !== 'approved') {
-      throw new HTTPException(403, { message: 'Akun kemitraan Anda masih dalam proses kurasi atau belum disetujui.' })
+  const scopeParam = c.req.query('scope')
+  const isPersonalScope = scopeParam === 'seller' || scopeParam === 'personal'
+
+  if (isPersonalScope || (user.role !== 'super_admin' && !(user.permissions || []).includes('edit_any_product'))) {
+    if (user.role !== 'super_admin' && !(user.permissions || []).includes('edit_any_product')) {
+      const dbSeller = await c.env.DB.prepare('SELECT seller_status, is_active FROM users WHERE id = ?').bind(user.id).first<{ seller_status: string; is_active: number }>()
+      if (!dbSeller || dbSeller.is_active === 0 || dbSeller.seller_status !== 'approved') {
+        throw new HTTPException(403, { message: 'Akun kemitraan Anda masih dalam proses kurasi atau belum disetujui.' })
+      }
     }
     query += " WHERE author_id = ?"
     params.push(user.id)
@@ -1497,8 +1703,109 @@ products.get('/admin/all', requirePermission('view_dashboard'), async (c) => {
   query += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
   params.push(limit, offset)
 
-  const results = await c.env.DB.prepare(query).bind(...params).all()
+  const results = await getProductsDb(c.env).prepare(query).bind(...params).all()
   return c.json({ data: results.results, limit, offset })
+})
+
+// 2. Admin & Kurator mengambil antrean produk yang menunggu kurasi
+// PENTING: Wajib didaftarkan SEBELUM /admin/:id agar tidak terbentur route shadowing di Hono
+products.get('/admin/curation-queue', rateLimit(60, 60, 'curate_queue'), async (c) => {
+  const user = c.get('user')
+  if (!isPartnershipOrProductManager(user)) {
+    throw new HTTPException(403, { message: 'Akses ditolak. Fitur kurasi produk hanya untuk Administrator dan Manager Kemitraan & Produk.' })
+  }
+
+  const { limit, offset } = getPagination(c, 30, 100)
+  const search = c.req.query('search')?.trim() || ''
+  const categoryId = c.req.query('category_id')?.trim() || ''
+  const sort = c.req.query('sort') || 'oldest'
+
+  // Susun klausul kondisi antrean kurasi
+  const conditions = ["p.status = 'pending_review'"]
+  const params: any[] = []
+
+  if (search) {
+    // Data akun ada di basis data utama: cari ID pemilik yang cocok lebih dulu (dibatasi), lalu filter di katalog
+    const s = `%${search}%`
+    const matchedAuthors = await c.env.DB.prepare(
+      'SELECT id FROM users WHERE name LIKE ? OR email LIKE ? LIMIT 200'
+    ).bind(s, s).all<{ id: string }>()
+    const matchedAuthorIdsJson = JSON.stringify((matchedAuthors.results || []).map(r => r.id))
+    conditions.push('(p.title LIKE ? OR p.slug LIKE ? OR p.author_id IN (SELECT value FROM json_each(?)))')
+    params.push(s, s, matchedAuthorIdsJson)
+  }
+
+  if (categoryId) {
+    conditions.push('p.category_id = ?')
+    params.push(categoryId)
+  }
+
+  let orderBy = 'p.submitted_for_review_at ASC'
+  if (sort === 'newest') {
+    orderBy = 'p.submitted_for_review_at DESC'
+  } else if (sort === 'price_desc') {
+    orderBy = 'p.price DESC'
+  } else if (sort === 'price_asc') {
+    orderBy = 'p.price ASC'
+  }
+
+  const whereClause = `WHERE ${conditions.join(' AND ')}`
+
+  try {
+    const dbProducts = getProductsDb(c.env)
+    // 1. Total data yang cocok dengan kriteria pencarian/filter aktif
+    const countResult = await dbProducts.prepare(`
+      SELECT COUNT(*) as total
+      FROM products p
+      ${whereClause}
+    `).bind(...params).first<{ total: number }>()
+    const total = Number(countResult?.total) || 0
+
+    // 2. Total seluruh antrean pending_review (sebagai indikator grand total antrean)
+    const grandTotalResult = await dbProducts.prepare(`
+      SELECT COUNT(*) as total FROM products WHERE status = 'pending_review'
+    `).first<{ total: number }>()
+    const totalUnfiltered = Number(grandTotalResult?.total) || 0
+
+    // 3. Ambil data dengan proyeksi ringan (tanpa p.description untuk memangkas bandwidth & memory)
+    const query = `
+      SELECT p.id, p.slug, p.title, p.price, p.original_price, 
+             p.cover_image_key, p.cover_image_alt, p.file_r2_key, p.status, 
+             p.review_notes, p.submitted_for_review_at, p.category_id, p.author_id
+      FROM products p
+      ${whereClause}
+      ORDER BY ${orderBy}
+      LIMIT ? OFFSET ?
+    `
+    const list = await dbProducts.prepare(query).bind(...params, limit, offset).all()
+    const rawResults = (list?.results || []) as any[]
+
+    // Lengkapi identitas pemilik dari basis data utama (satu kueri)
+    const authorIds = Array.from(new Set(rawResults.map(r => r.author_id).filter(Boolean)))
+    const authorMap = new Map<string, any>()
+    if (authorIds.length > 0) {
+      const authors = await c.env.DB.prepare(
+        'SELECT id, name, email, avatar_url FROM users WHERE id IN (SELECT value FROM json_each(?))'
+      ).bind(JSON.stringify(authorIds)).all<any>()
+      for (const a of authors.results || []) authorMap.set(a.id, a)
+    }
+    const results = rawResults.map(({ author_id, ...rest }) => {
+      const a = authorMap.get(author_id)
+      return { ...rest, author_name: a?.name ?? null, author_email: a?.email ?? null, author_avatar: a?.avatar_url ?? null }
+    })
+
+    return c.json({
+      data: results,
+      total,
+      total_unfiltered: totalUnfiltered,
+      limit,
+      offset,
+      has_more: offset + results.length < total
+    })
+  } catch (err: any) {
+    console.error('Error saat mengambil antrean kurasi:', err)
+    throw new HTTPException(500, { message: 'Terjadi kendala saat memuat antrean kurasi produk. Silakan coba kembali sesaat lagi.' })
+  }
 })
 
 
@@ -1506,7 +1813,7 @@ products.get('/admin/preview-token/:id', requirePermission('edit_product'), asyn
   const targetId = c.req.param('id');
   const user = c.get('user');
 
-  const existing = await c.env.DB.prepare('SELECT id, author_id FROM products WHERE id = ?').bind(targetId).first<{ id: string; author_id: string }>();
+  const existing = await getProductsDb(c.env).prepare('SELECT id, author_id FROM products WHERE id = ?').bind(targetId).first<{ id: string; author_id: string }>();
   if (!existing) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' });
 
   if (user.role !== 'super_admin' && !(user.permissions || []).includes('edit_any_product')) {
@@ -1525,6 +1832,51 @@ products.get('/admin/preview-token/:id', requirePermission('edit_product'), asyn
   return c.json({ data: token });
 });
 
+products.get('/admin/:id/reviews', requirePermission('edit_product'), rateLimit(60, 60, 'seller_product_reviews'), async (c) => {
+  const targetId = c.req.param('id');
+  const user = c.get('user');
+
+  const existing = await getProductsDb(c.env).prepare('SELECT id, title, slug, author_id, average_rating, total_reviews FROM products WHERE id = ?').bind(targetId).first<{ id: string; title: string; slug: string; author_id: string; average_rating: number; total_reviews: number }>();
+  if (!existing) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' });
+
+  if (user.role !== 'super_admin' && !(user.permissions || []).includes('edit_any_product')) {
+    if (existing.author_id !== user.id) {
+      throw new HTTPException(403, { message: 'Anda tidak berhak melihat ulasan produk milik mitra lain.' });
+    }
+  }
+
+  const { limit, offset } = getPagination(c, 50, 100);
+
+  const reviews = await getProductsDb(c.env).prepare(`
+    SELECT r.id, r.rating, r.comment, r.created_at, r.user_id
+    FROM product_reviews r
+    WHERE r.product_id = ?
+    ORDER BY r.created_at DESC
+    LIMIT ? OFFSET ?
+  `).bind(targetId, limit, offset).all();
+
+  const totalReviewsCount = await getProductsDb(c.env).prepare(`
+    SELECT COUNT(*) as count FROM product_reviews WHERE product_id = ?
+  `).bind(targetId).first<{ count: number }>();
+
+  return c.json({
+    success: true,
+    data: {
+      product: {
+        id: existing.id,
+        title: existing.title,
+        slug: existing.slug,
+        average_rating: Number(existing.average_rating) || 0,
+        total_reviews: Number(existing.total_reviews) || 0
+      },
+      reviews: reviews.results,
+      total: totalReviewsCount?.count || 0,
+      limit,
+      offset
+    }
+  });
+});
+
 products.get('/admin/:id', requirePermission('edit_product'), async (c) => {
   const targetId = c.req.param('id')
   const user = c.get('user')
@@ -1541,7 +1893,30 @@ products.get('/admin/:id', requirePermission('edit_product'), async (c) => {
     params.push(user.id)
   }
 
-  const product = await c.env.DB.prepare(query).bind(...params).first()
+  const product = await getProductsDb(c.env).prepare(query).bind(...params).first()
+  if (!product) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' })
+
+  return c.json({ data: product })
+})
+
+// Alias route untuk membaca detail produk langsung via /products/:id
+products.get('/:id', requirePermission('edit_product'), async (c) => {
+  const targetId = c.req.param('id')
+  const user = c.get('user')
+
+  let query = "SELECT * FROM products WHERE id = ?"
+  const params: any[] = [targetId]
+
+  if (user.role !== 'super_admin' && !(user.permissions || []).includes('edit_any_product')) {
+    const dbSeller = await c.env.DB.prepare('SELECT seller_status, is_active FROM users WHERE id = ?').bind(user.id).first<{ seller_status: string; is_active: number }>()
+    if (!dbSeller || dbSeller.is_active === 0 || dbSeller.seller_status !== 'approved') {
+      throw new HTTPException(403, { message: 'Akun kemitraan Anda masih dalam proses kurasi atau belum disetujui.' })
+    }
+    query += " AND author_id = ?"
+    params.push(user.id)
+  }
+
+  const product = await getProductsDb(c.env).prepare(query).bind(...params).first()
   if (!product) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' })
 
   return c.json({ data: product })
@@ -1573,9 +1948,10 @@ products.post('/', requirePermission('create_product'), rateLimit(30, 60, 'produ
 
   const id = crypto.randomUUID()
   const authorId = user.id
+  const dbProducts = getProductsDb(c.env)
 
   if (body.category_id) {
-    const catCheck = await c.env.DB.prepare('SELECT type FROM categories WHERE id = ?').bind(body.category_id).first()
+    const catCheck = await dbProducts.prepare('SELECT type FROM categories WHERE id = ?').bind(body.category_id).first()
     if (!catCheck || catCheck.type !== 'product') {
       throw new HTTPException(400, { message: 'Kategori yang dipilih tidak valid untuk produk.' })
     }
@@ -1583,7 +1959,7 @@ products.post('/', requirePermission('create_product'), rateLimit(30, 60, 'produ
 
   // Validasi batas minimum harga produk berbayar sesuai kebijakan platform
   if (body.price > 0) {
-    const feeConfig = await c.env.DB.prepare(`
+    const feeConfig = await getTransactionsDb(c.env).prepare(`
       SELECT min_product_price FROM admin_fee_config
       WHERE datetime(effective_from) <= datetime('now')
       ORDER BY effective_from DESC LIMIT 1
@@ -1596,11 +1972,21 @@ products.post('/', requirePermission('create_product'), rateLimit(30, 60, 'produ
     }
   }
 
-  // SECURITY HARDENING (Point #3): Validasi kepemilikan file_r2_key jika diisi
-  if (body.file_r2_key && !isPrivilegedStaff) {
-    const fileMedia = await c.env.DB.prepare('SELECT uploaded_by FROM media WHERE r2_key = ?').bind(body.file_r2_key).first<{ uploaded_by: string | null }>()
-    if (!fileMedia || fileMedia.uploaded_by !== user.id) {
-      throw new HTTPException(403, { message: 'Berkas digital yang dipilih tidak valid atau bukan milik Anda.' })
+  // SECURITY HARDENING (Point #3): Validasi kepemilikan berkas media di DB_MEDIA jika diisi oleh non-staff
+  if (!isPrivilegedStaff) {
+    const keysToVerify = [
+      body.file_r2_key,
+      body.cover_image_key,
+      body.detail_image_1_key,
+      body.detail_image_2_key,
+      body.detail_image_3_key
+    ].filter(Boolean) as string[]
+
+    for (const keyToCheck of keysToVerify) {
+      const mediaRec = await getMediaDb(c.env).prepare('SELECT uploaded_by FROM media WHERE r2_key = ?').bind(keyToCheck).first<{ uploaded_by: string | null }>()
+      if (!mediaRec || mediaRec.uploaded_by !== user.id) {
+        throw new HTTPException(403, { message: 'Berkas media atau file produk yang dipilih tidak valid atau bukan milik Anda.' })
+      }
     }
   }
 
@@ -1611,30 +1997,41 @@ products.post('/', requirePermission('create_product'), rateLimit(30, 60, 'produ
   }
 
   try {
-    // Insert produk + snapshot harga awal secara atomik
-    await c.env.DB.batch([
-      c.env.DB.prepare(`
+    const insertProductSql = `
         INSERT INTO products (
           id, slug, title, description, price, original_price, cover_image_key, cover_image_alt, detail_image_1_key, detail_image_1_alt, detail_image_2_key, detail_image_2_alt, detail_image_3_key, detail_image_3_alt, file_r2_key, status, author_id, category_id, meta_title, meta_description
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).bind(
-        id, productSlug, body.title, cleanDescription, body.price, body.original_price ?? null, 
-        body.cover_image_key || null, body.cover_image_alt ?? null,
-        body.detail_image_1_key || null, body.detail_image_1_alt ?? null,
-        body.detail_image_2_key || null, body.detail_image_2_alt ?? null,
-        body.detail_image_3_key || null, body.detail_image_3_alt ?? null,
-        body.file_r2_key || null, body.status, authorId,
-        body.category_id || null, body.meta_title || null, body.meta_description || null
-      ),
-      // Snapshot harga awal produk
-      c.env.DB.prepare(`
+      `
+    const insertProductParams = [
+      id, productSlug, body.title, cleanDescription, body.price, body.original_price ?? null, 
+      body.cover_image_key || null, body.cover_image_alt ?? null,
+      body.detail_image_1_key || null, body.detail_image_1_alt ?? null,
+      body.detail_image_2_key || null, body.detail_image_2_alt ?? null,
+      body.detail_image_3_key || null, body.detail_image_3_alt ?? null,
+      body.file_r2_key || null, body.status, authorId,
+      body.category_id || null, body.meta_title || null, body.meta_description || null
+    ]
+    // Snapshot harga awal produk (sekarang berada satu basis data di DB_PRODUCTS secara atomik)
+    const insertPriceHistoryStmt = dbProducts.prepare(`
         INSERT INTO product_price_history (id, product_id, price, original_price, changed_by, change_reason)
         VALUES (?, ?, ?, ?, ?, ?)
       `).bind(
         crypto.randomUUID(), id, body.price, body.original_price ?? null,
         authorId, 'Harga awal saat produk dibuat'
       )
-    ])
+
+    await dbProducts.batch([dbProducts.prepare(insertProductSql).bind(...insertProductParams), insertPriceHistoryStmt])
+
+    // Pembersihan aktif berkas media orphan dari sesi pembuatan produk yang tidak jadi dipakai
+    if (body.session_media_keys && body.session_media_keys.length > 0) {
+      const activeProductKeys = new Set(
+        [body.file_r2_key, body.cover_image_key, body.detail_image_1_key, body.detail_image_2_key, body.detail_image_3_key].filter(Boolean) as string[]
+      )
+      const unusedSessionKeys = body.session_media_keys.filter((k: string) => !activeProductKeys.has(k))
+      if (unusedSessionKeys.length > 0) {
+        c.executionCtx.waitUntil(cleanupOrphanedMediaKeys(c.env, unusedSessionKeys, undefined, id))
+      }
+    }
 
     c.executionCtx.waitUntil(invalidateProductCaches(c.env.KV, productSlug))
     return c.json({ message: 'Produk berhasil dibuat.', id })
@@ -1652,9 +2049,10 @@ products.put('/:id', requirePermission('edit_product'), rateLimit(30, 60, 'produ
   const body = c.req.valid('json')
 
   const cleanDescription = body.description ? sanitizeRichContent(body.description) : null
+  const dbProducts = getProductsDb(c.env)
 
   if (body.category_id) {
-    const catCheck = await c.env.DB.prepare('SELECT type FROM categories WHERE id = ?').bind(body.category_id).first()
+    const catCheck = await dbProducts.prepare('SELECT type FROM categories WHERE id = ?').bind(body.category_id).first()
     if (!catCheck || catCheck.type !== 'product') {
       throw new HTTPException(400, { message: 'Kategori yang dipilih tidak valid untuk produk.' })
     }
@@ -1662,7 +2060,7 @@ products.put('/:id', requirePermission('edit_product'), rateLimit(30, 60, 'produ
 
   // Validasi batas minimum harga produk berbayar sesuai kebijakan platform
   if (body.price > 0) {
-    const feeConfig = await c.env.DB.prepare(`
+    const feeConfig = await getTransactionsDb(c.env).prepare(`
       SELECT min_product_price FROM admin_fee_config
       WHERE datetime(effective_from) <= datetime('now')
       ORDER BY effective_from DESC LIMIT 1
@@ -1675,12 +2073,19 @@ products.put('/:id', requirePermission('edit_product'), rateLimit(30, 60, 'produ
     }
   }
 
-  const existing = await c.env.DB.prepare('SELECT author_id, status, price, original_price, file_r2_key, cover_image_key, cover_image_alt, detail_image_1_key, detail_image_1_alt, detail_image_2_key, detail_image_2_alt, detail_image_3_key, detail_image_3_alt, slug FROM products WHERE id = ?').bind(targetId).first<{ author_id: string; status: string; price: number; original_price: number | null; file_r2_key: string | null; cover_image_key: string | null; cover_image_alt: string | null; detail_image_1_key: string | null; detail_image_1_alt: string | null; detail_image_2_key: string | null; detail_image_2_alt: string | null; detail_image_3_key: string | null; detail_image_3_alt: string | null; slug: string }>()
+  const existing = await dbProducts.prepare('SELECT author_id, status, price, original_price, file_r2_key, cover_image_key, cover_image_alt, detail_image_1_key, detail_image_1_alt, detail_image_2_key, detail_image_2_alt, detail_image_3_key, detail_image_3_alt, slug, updated_at FROM products WHERE id = ?').bind(targetId).first<{ author_id: string; status: string; price: number; original_price: number | null; file_r2_key: string | null; cover_image_key: string | null; cover_image_alt: string | null; detail_image_1_key: string | null; detail_image_1_alt: string | null; detail_image_2_key: string | null; detail_image_2_alt: string | null; detail_image_3_key: string | null; detail_image_3_alt: string | null; slug: string; updated_at: string }>()
   if (!existing) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' })
 
   // Blokir edit produk yang sudah diarsipkan (mencegah un-archive bypass & perubahan data)
   if (existing.status === 'archived') {
     throw new HTTPException(403, { message: 'Produk yang sudah diarsipkan tidak dapat diedit. Buat produk baru jika diperlukan.' })
+  }
+
+  // IMMUTABILITY LOCK: Kunci edit produk saat berada di antrean kurasi untuk mencegah Bait-and-Switch & Race Condition
+  if (existing.status === 'pending_review' && user.role !== 'super_admin' && !(user.permissions || []).includes('edit_any_product')) {
+    throw new HTTPException(400, {
+      message: 'Produk sedang dalam antrean kurasi dan terkunci dari perubahan. Silakan tunggu hingga peninjauan kurator selesai atau hubungi admin.'
+    })
   }
 
   if (user.role !== 'super_admin' && !(user.permissions || []).includes('edit_any_product')) {
@@ -1693,10 +2098,10 @@ products.put('/:id', requirePermission('edit_product'), rateLimit(30, 60, 'produ
     }
   }
 
-  // LOOPHOLE FIX: Cegah downgrade dari 'published' ke 'draft'
-  // Jika ini dibiarkan, Seller bisa mengubah produk 'published' menjadi 'draft', lalu menembak endpoint Hard Delete!
-  if (existing.status === 'published' && body.status === 'draft') {
-    throw new HTTPException(400, { message: 'Produk yang sudah publik tidak dapat dikembalikan menjadi draf. Gunakan fitur Arsip jika ingin menyembunyikannya dari etalase.' })
+  // LOOPHOLE FIX: Cegah downgrade dari 'published' atau 'pending_review' ke 'draft'
+  // Jika ini dibiarkan, Seller bisa mengubah produk menjadi 'draft', lalu menembak endpoint Hard Delete!
+  if ((existing.status === 'published' || existing.status === 'pending_review') && body.status === 'draft') {
+    throw new HTTPException(400, { message: 'Produk yang sedang dikurasi atau sudah publik tidak dapat dikembalikan menjadi draf. Gunakan fitur Arsip jika ingin menyembunyikannya dari etalase.' })
   }
 
   // Seller biasa tidak boleh langsung menyetel produk non-published menjadi published
@@ -1722,11 +2127,21 @@ products.put('/:id', requirePermission('edit_product'), rateLimit(30, 60, 'produ
   const newDetail3Key = body.detail_image_3_key !== undefined ? body.detail_image_3_key : existing.detail_image_3_key
   const newDetail3Alt = body.detail_image_3_alt !== undefined ? body.detail_image_3_alt : existing.detail_image_3_alt
 
-  // SECURITY HARDENING (Point #3): Validasi kepemilikan file_r2_key jika diganti/diisi baru
-  if (body.file_r2_key && body.file_r2_key !== existing.file_r2_key && user.role !== 'super_admin' && !(user.permissions || []).includes('edit_any_product')) {
-    const fileMedia = await c.env.DB.prepare('SELECT uploaded_by FROM media WHERE r2_key = ?').bind(body.file_r2_key).first<{ uploaded_by: string | null }>()
-    if (!fileMedia || fileMedia.uploaded_by !== user.id) {
-      throw new HTTPException(403, { message: 'Berkas digital yang dipilih tidak valid atau bukan milik Anda.' })
+  // SECURITY HARDENING (Point #3): Validasi kepemilikan berkas media di DB_MEDIA jika diganti/diisi baru oleh non-staff
+  if (user.role !== 'super_admin' && !(user.permissions || []).includes('edit_any_product')) {
+    const newlyChangedKeys = [
+      body.file_r2_key && body.file_r2_key !== existing.file_r2_key ? body.file_r2_key : null,
+      body.cover_image_key && body.cover_image_key !== existing.cover_image_key ? body.cover_image_key : null,
+      body.detail_image_1_key && body.detail_image_1_key !== existing.detail_image_1_key ? body.detail_image_1_key : null,
+      body.detail_image_2_key && body.detail_image_2_key !== existing.detail_image_2_key ? body.detail_image_2_key : null,
+      body.detail_image_3_key && body.detail_image_3_key !== existing.detail_image_3_key ? body.detail_image_3_key : null
+    ].filter(Boolean) as string[]
+
+    for (const keyToCheck of newlyChangedKeys) {
+      const mediaRec = await getMediaDb(c.env).prepare('SELECT uploaded_by FROM media WHERE r2_key = ?').bind(keyToCheck).first<{ uploaded_by: string | null }>()
+      if (!mediaRec || mediaRec.uploaded_by !== user.id) {
+        throw new HTTPException(403, { message: 'Berkas media atau file produk yang dipilih tidak valid atau bukan milik Anda.' })
+      }
     }
   }
 
@@ -1746,8 +2161,7 @@ products.put('/:id', requirePermission('edit_product'), rateLimit(30, 60, 'produ
   const productSlug = generateSlug(body.title) || existing.slug
 
   try {
-    const statements = [
-      c.env.DB.prepare(`
+    const updateProductStmt = dbProducts.prepare(`
         UPDATE products SET
           slug = ?, title = ?, description = ?, price = ?, original_price = ?,
           cover_image_key = ?, cover_image_alt = ?,
@@ -1755,21 +2169,20 @@ products.put('/:id', requirePermission('edit_product'), rateLimit(30, 60, 'produ
           detail_image_2_key = ?, detail_image_2_alt = ?,
           detail_image_3_key = ?, detail_image_3_alt = ?,
           file_r2_key = ?, status = ?, category_id = ?, meta_title = ?, meta_description = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
+        WHERE id = ? AND status = ?
       `).bind(
         productSlug, body.title, cleanDescription, body.price, body.original_price ?? null,
         newCoverKey || null, newCoverAlt ?? null,
         newDetail1Key || null, newDetail1Alt ?? null,
         newDetail2Key || null, newDetail2Alt ?? null,
         newDetail3Key || null, newDetail3Alt ?? null,
-        newFileKey || null, body.status, body.category_id || null, body.meta_title || null, body.meta_description || null, targetId
+        newFileKey || null, body.status, body.category_id || null, body.meta_title || null, body.meta_description || null, targetId, existing.status
       )
-    ]
 
-    // Jika harga berubah, simpan snapshot riwayat harga
+    const statements = [updateProductStmt]
     if (priceChanged) {
       statements.push(
-        c.env.DB.prepare(`
+        dbProducts.prepare(`
           INSERT INTO product_price_history (id, product_id, price, original_price, changed_by, change_reason)
           VALUES (?, ?, ?, ?, ?, ?)
         `).bind(
@@ -1778,18 +2191,34 @@ products.put('/:id', requirePermission('edit_product'), rateLimit(30, 60, 'produ
         )
       )
     }
-
-    // Log history jika slug berubah
-    if (existing && existing.slug && productSlug && productSlug !== existing.slug) {
-      const historyId = crypto.randomUUID()
-      statements.push(c.env.DB.prepare(`
-        INSERT INTO slug_history (id, type, reference_id, old_slug, new_slug)
-        VALUES (?, 'product', ?, ?, ?)
-        ON CONFLICT(old_slug, type) DO UPDATE SET new_slug = excluded.new_slug, reference_id = excluded.reference_id
-      `).bind(historyId, targetId, existing.slug, productSlug))
+    const batchRes = await dbProducts.batch(statements)
+    if (batchRes[0]?.meta?.changes === 0) {
+      throw new HTTPException(409, { message: 'Status produk telah berubah atau sedang diproses oleh sesi lain. Silakan muat ulang halaman.' })
     }
 
-    await c.env.DB.batch(statements)
+    // Log history ke DB_LOGS jika slug berubah (Non-blocking via executionCtx)
+    if (existing && existing.slug && productSlug && productSlug !== existing.slug) {
+      c.executionCtx.waitUntil(recordSlugHistory(c.env, 'product', targetId, existing.slug, productSlug))
+    }
+
+    // Pembersihan aktif gambar cover/detail lama yang diganti & berkas sesi yang tidak jadi dipakai
+    // CATATAN PENTING: existing.file_r2_key TIDAK PERNAH dimasukkan ke kandidat hapus saat PUT demi melindungi hak unduh pembeli!
+    const previousVisualKeys = [
+      existing.cover_image_key,
+      existing.detail_image_1_key,
+      existing.detail_image_2_key,
+      existing.detail_image_3_key
+    ].filter(Boolean) as string[]
+    const candidateCleanupKeys = Array.from(new Set([...previousVisualKeys, ...(body.session_media_keys || [])]))
+    if (candidateCleanupKeys.length > 0) {
+      const protectedKeys = new Set(
+        [existing.file_r2_key, newFileKey, newCoverKey, newDetail1Key, newDetail2Key, newDetail3Key].filter(Boolean) as string[]
+      )
+      const unusedProductKeys = candidateCleanupKeys.filter((k: string) => !protectedKeys.has(k))
+      if (unusedProductKeys.length > 0) {
+        c.executionCtx.waitUntil(cleanupOrphanedMediaKeys(c.env, unusedProductKeys, undefined, targetId))
+      }
+    }
 
     c.executionCtx.waitUntil(invalidateProductCaches(c.env.KV, productSlug || existing.slug))
     return c.json({ message: 'Produk berhasil diperbarui.' })
@@ -1804,8 +2233,9 @@ products.put('/:id', requirePermission('edit_product'), rateLimit(30, 60, 'produ
 products.put('/:id/archive', requirePermission('edit_product'), rateLimit(30, 60, 'product_write'), async (c) => {
   const targetId = c.req.param('id')
   const user = c.get('user')
+  const dbProducts = getProductsDb(c.env)
 
-  const existing = await c.env.DB.prepare('SELECT author_id, status FROM products WHERE id = ?').bind(targetId).first()
+  const existing = await dbProducts.prepare('SELECT author_id, status, slug FROM products WHERE id = ?').bind(targetId).first()
   if (!existing) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' })
 
   // Otorisasi Kepemilikan & Status Kemitraan
@@ -1825,8 +2255,15 @@ products.put('/:id/archive', requirePermission('edit_product'), rateLimit(30, 60
   if (existing.status === 'draft') {
     throw new HTTPException(400, { message: 'Produk draft tidak bisa diarsipkan, silakan hapus permanen.' })
   }
+  // Cegah mengarsipkan produk yang sedang dalam antrean kurasi aktif
+  if (existing.status === 'pending_review' && user.role !== 'super_admin' && !(user.permissions || []).includes('edit_any_product')) {
+    throw new HTTPException(400, { message: 'Produk yang sedang dalam antrean kurasi tidak dapat diarsipkan. Tunggu hingga proses peninjauan kurator selesai.' })
+  }
 
-  await c.env.DB.prepare("UPDATE products SET status = 'archived', slug = slug || '-archived-' || strftime('%s', 'now'), updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(targetId).run()
+  const archiveRes = await dbProducts.prepare("UPDATE products SET status = 'archived', slug = slug || '-archived-' || strftime('%s', 'now'), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = ?").bind(targetId, existing.status).run()
+  if (archiveRes.meta?.changes === 0) {
+    throw new HTTPException(409, { message: 'Status produk telah berubah, silakan muat ulang halaman.' })
+  }
   
   c.executionCtx.waitUntil(invalidateProductCaches(c.env.KV, (existing as any).slug))
   return c.json({ message: 'Produk berhasil diarsipkan.' })
@@ -1835,8 +2272,21 @@ products.put('/:id/archive', requirePermission('edit_product'), rateLimit(30, 60
 products.delete('/:id', requirePermission('delete_product'), rateLimit(30, 60, 'product_write'), async (c) => {
   const targetId = c.req.param('id')
   const user = c.get('user')
+  const dbProducts = getProductsDb(c.env)
+  const dbTransactions = getTransactionsDb(c.env)
 
-  const existing = await c.env.DB.prepare('SELECT author_id, file_r2_key, status FROM products WHERE id = ?').bind(targetId).first<{ author_id: string; file_r2_key: string | null; status: string }>()
+  const existing = await dbProducts.prepare(
+    'SELECT author_id, file_r2_key, cover_image_key, detail_image_1_key, detail_image_2_key, detail_image_3_key, status, slug FROM products WHERE id = ?'
+  ).bind(targetId).first<{
+    author_id: string
+    file_r2_key: string | null
+    cover_image_key: string | null
+    detail_image_1_key: string | null
+    detail_image_2_key: string | null
+    detail_image_3_key: string | null
+    status: string
+    slug?: string
+  }>()
   if (!existing) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' })
 
   const isSuperAdmin = user.role === 'super_admin'
@@ -1853,12 +2303,20 @@ products.delete('/:id', requirePermission('delete_product'), rateLimit(30, 60, '
   }
   
   // 1. CEK INTEGRITAS TRANSAKSI: Jika produk sudah pernah memiliki riwayat penjualan di sale_transactions, DILARANG HARD DELETE!
-  const salesCheck = await c.env.DB.prepare('SELECT COUNT(*) as count FROM sale_transactions WHERE product_id = ?').bind(targetId).first<{ count: number }>()
+  const salesCheck = await dbTransactions.prepare('SELECT COUNT(*) as count FROM sale_transactions WHERE product_id = ?').bind(targetId).first<{ count: number }>()
   if (salesCheck && salesCheck.count > 0) {
     throw new HTTPException(400, {
       message: 'Produk ini telah memiliki riwayat transaksi pembelian oleh pengguna. Demi integritas hak unduh pembeli dan pembukuan keuangan, produk tidak dapat dihapus permanen. Silakan gunakan fitur Arsip.'
     })
   }
+
+  const productMediaKeys = [
+    existing.file_r2_key,
+    existing.cover_image_key,
+    existing.detail_image_1_key,
+    existing.detail_image_2_key,
+    existing.detail_image_3_key
+  ].filter(Boolean) as string[]
 
   // 2. ATURAN HARD DELETE HANYA SUPER ADMIN:
   if (!isSuperAdmin) {
@@ -1866,22 +2324,27 @@ products.delete('/:id', requirePermission('delete_product'), rateLimit(30, 60, '
     if (existing.status !== 'draft') {
       throw new HTTPException(403, { message: 'Anda hanya diizinkan menghapus produk draf. Gunakan fitur Arsip untuk produk publik.' })
     }
-    // Hapus record produk draf di database D1 tanpa menyentuh/memusnahkan file R2
-    await c.env.DB.prepare('DELETE FROM products WHERE id = ?').bind(targetId).run()
+    // Hapus record produk draf di database D1 (Cek status = 'draft' secara atomik)
+    const delRes = await dbProducts.prepare("DELETE FROM products WHERE id = ? AND status = 'draft'").bind(targetId).run()
+    if (delRes.meta?.changes === 0) {
+      throw new HTTPException(409, { message: 'Status produk telah berubah atau telah disetujui, produk draf tidak dapat dihapus.' })
+    }
+    await dbProducts.prepare('DELETE FROM product_price_history WHERE product_id = ?').bind(targetId).run().catch(() => {})
+    if (productMediaKeys.length > 0) {
+      c.executionCtx.waitUntil(cleanupOrphanedMediaKeys(c.env, productMediaKeys, undefined, targetId))
+    }
     c.executionCtx.waitUntil(invalidateProductCaches(c.env.KV, (existing as any).slug))
     return c.json({ message: 'Rancangan draf produk berhasil dihapus.' })
   }
 
   // 3. EKSEKUSI SUPER ADMIN HARD DELETE (Hanya jika belum pernah ada transaksi penjualan):
-  const deleteBatch: any[] = []
-  if (existing.file_r2_key) {
-    await c.env.R2.delete(existing.file_r2_key as string).catch(() => {})
-    deleteBatch.push(c.env.DB.prepare('DELETE FROM media WHERE r2_key = ?').bind(existing.file_r2_key))
+  await dbProducts.batch([
+    dbProducts.prepare('DELETE FROM products WHERE id = ?').bind(targetId),
+    dbProducts.prepare('DELETE FROM product_price_history WHERE product_id = ?').bind(targetId)
+  ])
+  if (productMediaKeys.length > 0) {
+    await cleanupOrphanedMediaKeys(c.env, productMediaKeys, undefined, targetId)
   }
-  
-  // Eksekusi Hard Delete D1 secara Atomik
-  deleteBatch.push(c.env.DB.prepare('DELETE FROM products WHERE id = ?').bind(targetId))
-  await c.env.DB.batch(deleteBatch)
 
   c.executionCtx.waitUntil(invalidateProductCaches(c.env.KV, (existing as any).slug))
   return c.json({ message: 'Produk dan berkas digital berhasil dimusnahkan permanen oleh Super Admin.' })
@@ -1902,7 +2365,8 @@ products.post('/:id/submit-review', rateLimit(30, 60, 'product_submit_review'), 
     }
   }
 
-  const product = await c.env.DB.prepare(
+  const dbProducts = getProductsDb(c.env)
+  const product = await dbProducts.prepare(
     'SELECT id, author_id, status, title, price, cover_image_key, file_r2_key FROM products WHERE id = ?'
   ).bind(targetId).first<any>()
 
@@ -1938,7 +2402,7 @@ products.post('/:id/submit-review', rateLimit(30, 60, 'product_submit_review'), 
     throw new HTTPException(400, { message: 'Berkas digital produk (.zip) wajib diunggah sebelum mengajukan kurasi.' })
   }
 
-  const res = await c.env.DB.prepare(`
+  const res = await dbProducts.prepare(`
     UPDATE products 
     SET status = 'pending_review', 
         submitted_for_review_at = CURRENT_TIMESTAMP,
@@ -1953,40 +2417,80 @@ products.post('/:id/submit-review', rateLimit(30, 60, 'product_submit_review'), 
   return c.json({ message: 'Produk berhasil diajukan untuk peninjauan admin.' })
 })
 
-// 2. Admin mengambil antrean produk yang menunggu kurasi (Khusus Super Admin & Admin)
-products.get('/admin/curation-queue', rateLimit(60, 60, 'curate_queue'), async (c) => {
+// 2. Seller membatalkan pengajuan kurasi (mengembalikan status menjadi draf untuk diedit kembali)
+products.post('/:id/cancel-review', rateLimit(30, 60, 'product_cancel_review'), async (c) => {
+  const targetId = c.req.param('id')
   const user = c.get('user')
-  if (!isSuperAdminOrAdmin(user)) {
-    throw new HTTPException(403, { message: 'Akses ditolak. Fitur kurasi produk hanya untuk Super Admin dan Admin.' })
+  const dbProducts = getProductsDb(c.env)
+
+  const product = await dbProducts.prepare(
+    'SELECT id, author_id, status FROM products WHERE id = ?'
+  ).bind(targetId).first<any>()
+
+  if (!product) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' })
+
+  // Anti-IDOR: hanya pemilik produk atau Super Admin yang boleh membatalkan
+  if (product.author_id !== user.id && user.role !== 'super_admin') {
+    throw new HTTPException(403, { message: 'Anda tidak berhak membatalkan pengajuan kurasi produk ini.' })
   }
 
-  const list = await c.env.DB.prepare(`
-    SELECT p.id, p.slug, p.title, p.description, p.price, p.original_price, 
-           p.cover_image_key, p.cover_image_alt, p.file_r2_key, p.status, 
-           p.review_notes, p.submitted_for_review_at, p.category_id,
-           u.name as author_name, u.email as author_email, u.avatar_url as author_avatar
-    FROM products p
-    LEFT JOIN users u ON p.author_id = u.id
-    WHERE p.status = 'pending_review'
-    ORDER BY p.submitted_for_review_at ASC
-  `).all()
+  // Validasi status saat ini
+  if (product.status !== 'pending_review') {
+    throw new HTTPException(400, { message: 'Hanya produk dalam antrean kurasi yang dapat dibatalkan pengajuannya.' })
+  }
 
-  return c.json({ data: list.results })
+  const res = await dbProducts.prepare(`
+    UPDATE products 
+    SET status = 'draft', 
+        submitted_for_review_at = NULL,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ? AND status = 'pending_review'
+  `).bind(targetId).run()
+
+  if (res.meta?.changes === 0) {
+    throw new HTTPException(409, { message: 'Status produk telah berubah, silakan muat ulang halaman.' })
+  }
+
+  return c.json({ message: 'Pengajuan kurasi berhasil dibatalkan. Status produk kembali menjadi draf.' })
 })
 
-// 3. Admin menyetujui produk -> terbit publik
+// 3. Admin / Kurator menyetujui produk -> terbit publik
 products.put('/admin/:id/approve', rateLimit(30, 60, 'curate_approve'), async (c) => {
   const user = c.get('user')
-  if (!isSuperAdminOrAdmin(user)) {
-    throw new HTTPException(403, { message: 'Akses ditolak. Fitur kurasi produk hanya untuk Super Admin dan Admin.' })
+  if (!isPartnershipOrProductManager(user)) {
+    throw new HTTPException(403, { message: 'Akses ditolak. Fitur kurasi produk hanya untuk Administrator dan Manager Kemitraan & Produk.' })
   }
 
   const targetId = c.req.param('id')
-  const prod = await c.env.DB.prepare('SELECT id, slug, status, cover_image_key, file_r2_key FROM products WHERE id = ?').bind(targetId).first<any>()
-  if (!prod) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' })
+  let customMessage: string | undefined
+  try {
+    const rawBody = await c.req.json()
+    if (rawBody && typeof rawBody.custom_message === 'string') {
+      customMessage = rawBody.custom_message.trim()
+    }
+  } catch {
+    // Body bersifat opsional
+  }
+
+  const dbProducts = getProductsDb(c.env)
+  const prodRow = await dbProducts.prepare(`
+    SELECT p.id, p.slug, p.title, p.price, p.status, p.cover_image_key, p.file_r2_key, p.author_id, p.updated_at
+    FROM products p
+    WHERE p.id = ?
+  `).bind(targetId).first<any>()
+  if (!prodRow) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' })
+
+  const authorRow = prodRow.author_id
+    ? await c.env.DB.prepare('SELECT name as author_name, phone_number as author_phone, store_name, seller_status, is_active as author_is_active FROM users WHERE id = ?').bind(prodRow.author_id).first<any>()
+    : null
+  const prod = { ...prodRow, ...(authorRow || {}) }
 
   if (prod.status !== 'pending_review') {
     throw new HTTPException(400, { message: 'Hanya produk dalam status menunggu kurasi yang dapat disetujui.' })
+  }
+  // Verifikasi integritas mitra seller: pastikan akun seller masih aktif dan berstatus approved
+  if (prod.author_id && (prod.author_is_active === 0 || prod.seller_status !== 'approved')) {
+    throw new HTTPException(400, { message: 'Produk tidak dapat disetujui karena akun kemitraan pembuat produk sedang tidak aktif atau belum disetujui.' })
   }
   if (!prod.cover_image_key) {
     throw new HTTPException(400, { message: 'Produk tidak dapat disetujui karena cover utama belum diunggah.' })
@@ -2020,53 +2524,96 @@ products.put('/admin/:id/approve', rateLimit(30, 60, 'curate_approve'), async (c
     }
   }
 
-  const approveRes = await c.env.DB.prepare(`
+  // ATOMIC APPROVAL DENGAN FILE_R2_KEY LOCK (Anti-TOCTOU & Anti-Bait-and-Switch):
+  // Pastikan bahwa file yang disetujui di D1 persis sama dengan file yang baru saja dipindai malware
+  const approveRes = await dbProducts.prepare(`
     UPDATE products 
     SET status = 'published', 
-        published_at = CURRENT_TIMESTAMP,
         reviewed_at = CURRENT_TIMESTAMP,
         reviewed_by = ?,
         review_notes = NULL,
         updated_at = CURRENT_TIMESTAMP
-    WHERE id = ? AND status = 'pending_review'
-  `).bind(user.id, targetId).run()
+    WHERE id = ? AND status = 'pending_review' AND file_r2_key = ?
+  `).bind(user.id, targetId, prod.file_r2_key).run()
 
   if (approveRes.meta?.changes === 0) {
-    throw new HTTPException(409, { message: 'Status produk telah berubah atau sudah diproses oleh kurator lain.' })
+    throw new HTTPException(409, { message: 'Status atau berkas produk telah berubah selama proses kurasi berlangsung. Silakan muat ulang halaman antrean untuk meninjau perubahan terbaru.' })
   }
 
   c.executionCtx.waitUntil(invalidateProductCaches(c.env.KV, prod.slug))
-  return c.json({ message: 'Produk berhasil disetujui dan telah tayang di etalase publik.' })
+
+  // Notifikasi WhatsApp ke Seller
+  let waNotification: { phone: string; message: string; chat_url: string } | null = null
+  if (prod.author_phone) {
+    const template = await getWhatsAppTemplate(c.env.DB, 'wa_template_product_approved', c.env.KV)
+    const priceFormatted = prod.price === 0 ? 'Gratis' : new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(prod.price)
+    const frontendUrl = c.env.FRONTEND_URL || 'https://asisten-guru.id'
+    const portalUrl = c.env.MITRA_PORTAL_URL || 'https://mitra.asisten-guru.id'
+    const variables = {
+      nama_mitra: prod.author_name || 'Bapak/Ibu Pendidik',
+      nama_toko: prod.store_name || prod.author_name || 'Toko Mitra',
+      judul_produk: prod.title || 'Produk Edukasi',
+      harga_produk: priceFormatted,
+      url_produk: `${frontendUrl}/p/${prod.slug}`,
+      portal_mitra_url: portalUrl,
+      dashboard_mitra_url: `${portalUrl}/dashboard`,
+      tanggal: new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })
+    }
+    const finalMsg = customMessage && customMessage.length > 0 ? customMessage : compileTemplate(template, variables)
+    waNotification = {
+      phone: prod.author_phone,
+      message: finalMsg,
+      chat_url: buildWhatsAppChatUrl(prod.author_phone, finalMsg)
+    }
+    c.executionCtx.waitUntil(sendWhatsAppNotification({ phone: prod.author_phone, message: finalMsg, env: c.env }))
+  }
+
+  return c.json({
+    message: 'Produk berhasil disetujui dan telah tayang di etalase publik.',
+    wa_notification: waNotification
+  })
 })
 
-// 4. Schema kurasi (Revisi / Tolak) yang mendukung notes maupun review_notes
+// 4. Schema kurasi (Revisi / Tolak) yang mendukung notes maupun review_notes serta custom_message
 const revisionSchema = z.object({
   review_notes: z.string().optional().nullable(),
-  notes: z.string().optional().nullable()
+  notes: z.string().optional().nullable(),
+  custom_message: z.string().optional().nullable()
 }).refine(data => {
   const val = (data.review_notes || data.notes || '').trim()
   return val.length >= 5 && val.length <= 1000
 }, { message: 'Catatan kurasi minimal 5 karakter dan maksimal 1000 karakter.' })
 
-// 4. Admin meminta revisi ke seller
+// 4. Admin / Kurator meminta revisi ke seller
 products.put('/admin/:id/request-revision', rateLimit(30, 60, 'curate_revision'), zValidator('json', revisionSchema), async (c) => {
   const user = c.get('user')
-  if (!isSuperAdminOrAdmin(user)) {
-    throw new HTTPException(403, { message: 'Akses ditolak. Fitur kurasi produk hanya untuk Super Admin dan Admin.' })
+  if (!isPartnershipOrProductManager(user)) {
+    throw new HTTPException(403, { message: 'Akses ditolak. Fitur kurasi produk hanya untuk Administrator dan Manager Kemitraan & Produk.' })
   }
 
   const targetId = c.req.param('id')
   const body = c.req.valid('json')
   const review_notes = stripHtml((body.review_notes || body.notes || '').trim())
+  const customMessage = body.custom_message ? body.custom_message.trim() : undefined
 
-  const prod = await c.env.DB.prepare('SELECT id, slug, status FROM products WHERE id = ?').bind(targetId).first<any>()
-  if (!prod) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' })
+  const dbProducts = getProductsDb(c.env)
+  const prodRow = await dbProducts.prepare(`
+    SELECT p.id, p.slug, p.title, p.status, p.author_id
+    FROM products p
+    WHERE p.id = ?
+  `).bind(targetId).first<any>()
+  if (!prodRow) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' })
+
+  const authorRow = prodRow.author_id
+    ? await c.env.DB.prepare('SELECT name as author_name, phone_number as author_phone, store_name FROM users WHERE id = ?').bind(prodRow.author_id).first<any>()
+    : null
+  const prod = { ...prodRow, ...(authorRow || {}) }
 
   if (prod.status !== 'pending_review') {
     throw new HTTPException(400, { message: 'Hanya produk dalam status menunggu kurasi yang dapat diminta revisi.' })
   }
 
-  const revRes = await c.env.DB.prepare(`
+  const revRes = await dbProducts.prepare(`
     UPDATE products 
     SET status = 'needs_revision', 
         review_notes = ?,
@@ -2081,28 +2628,55 @@ products.put('/admin/:id/request-revision', rateLimit(30, 60, 'curate_revision')
   }
 
   c.executionCtx.waitUntil(invalidateProductCaches(c.env.KV, prod.slug))
-  return c.json({ message: 'Catatan perbaikan berhasil dikirim ke seller.' })
+
+  // Notifikasi WhatsApp Permintaan Revisi
+  let waNotification: { phone: string; message: string; chat_url: string } | null = null
+  if (prod.author_phone) {
+    const template = await getWhatsAppTemplate(c.env.DB, 'wa_template_product_revision', c.env.KV)
+    const portalUrl = c.env.MITRA_PORTAL_URL || 'https://mitra.asisten-guru.id'
+    const variables = {
+      nama_mitra: prod.author_name || 'Bapak/Ibu Pendidik',
+      nama_toko: prod.store_name || prod.author_name || 'Toko Mitra',
+      judul_produk: prod.title || 'Produk Edukasi',
+      catatan_kurasi: review_notes,
+      portal_mitra_url: portalUrl,
+      tanggal: new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })
+    }
+    const finalMsg = customMessage && customMessage.length > 0 ? customMessage : compileTemplate(template, variables)
+    waNotification = {
+      phone: prod.author_phone,
+      message: finalMsg,
+      chat_url: buildWhatsAppChatUrl(prod.author_phone, finalMsg)
+    }
+    c.executionCtx.waitUntil(sendWhatsAppNotification({ phone: prod.author_phone, message: finalMsg, env: c.env }))
+  }
+
+  return c.json({
+    message: 'Catatan perbaikan berhasil dikirim ke seller.',
+    wa_notification: waNotification
+  })
 })
 
-// 5. Admin menolak produk
+// 5. Admin / Kurator menolak produk
 products.put('/admin/:id/reject', rateLimit(30, 60, 'curate_reject'), zValidator('json', revisionSchema), async (c) => {
   const user = c.get('user')
-  if (!isSuperAdminOrAdmin(user)) {
-    throw new HTTPException(403, { message: 'Akses ditolak. Fitur kurasi produk hanya untuk Super Admin dan Admin.' })
+  if (!isPartnershipOrProductManager(user)) {
+    throw new HTTPException(403, { message: 'Akses ditolak. Fitur kurasi produk hanya untuk Administrator dan Manager Kemitraan & Produk.' })
   }
 
   const targetId = c.req.param('id')
   const body = c.req.valid('json')
   const review_notes = stripHtml((body.review_notes || body.notes || '').trim())
 
-  const prod = await c.env.DB.prepare('SELECT id, slug, status FROM products WHERE id = ?').bind(targetId).first<any>()
+  const dbProducts = getProductsDb(c.env)
+  const prod = await dbProducts.prepare('SELECT id, slug, status FROM products WHERE id = ?').bind(targetId).first<any>()
   if (!prod) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' })
 
   if (prod.status !== 'pending_review') {
     throw new HTTPException(400, { message: 'Hanya produk dalam status menunggu kurasi yang dapat ditolak.' })
   }
 
-  const rejRes = await c.env.DB.prepare(`
+  const rejRes = await dbProducts.prepare(`
     UPDATE products 
     SET status = 'rejected', 
         review_notes = ?,
@@ -2120,34 +2694,37 @@ products.put('/admin/:id/reject', rateLimit(30, 60, 'curate_reject'), zValidator
   return c.json({ message: 'Produk telah ditolak dan tidak dapat ditayangkan.' })
 })
 
-// 6. Admin menginspeksi struktur file produk untuk kurasi (Microsoft Explorer format)
+// 6. Admin / Kurator menginspeksi struktur file produk untuk kurasi (Microsoft Explorer format)
 products.get('/admin/:id/files', rateLimit(60, 60, 'curate_files_inspect'), async (c) => {
   const user = c.get('user')
-  if (!isSuperAdminOrAdmin(user)) {
-    throw new HTTPException(403, { message: 'Akses ditolak. Fitur kurasi produk hanya untuk Super Admin dan Admin.' })
+  if (!isPartnershipOrProductManager(user)) {
+    throw new HTTPException(403, { message: 'Akses ditolak. Fitur kurasi produk hanya untuk Administrator dan Manager Kemitraan & Produk.' })
   }
 
   const targetId = c.req.param('id')
-  const prod = await c.env.DB.prepare(`
+  const prodRow = await getProductsDb(c.env).prepare(`
     SELECT p.id, p.slug, p.title, p.description, p.price, p.original_price, 
            p.cover_image_key, p.cover_image_alt, 
            p.detail_image_1_key, p.detail_image_1_alt,
            p.detail_image_2_key, p.detail_image_2_alt,
            p.detail_image_3_key, p.detail_image_3_alt,
            p.file_r2_key, p.status, p.review_notes, p.submitted_for_review_at, 
-           p.category_id, p.created_at, p.author_id,
-           u.name as author_name, u.email as author_email, u.avatar_url as author_avatar
+           p.category_id, p.created_at, p.author_id
     FROM products p
-    LEFT JOIN users u ON p.author_id = u.id
     WHERE p.id = ?
   `).bind(targetId).first<any>()
 
-  if (!prod) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' })
+  if (!prodRow) throw new HTTPException(404, { message: 'Produk tidak ditemukan.' })
+
+  const authorRow = prodRow.author_id
+    ? await c.env.DB.prepare('SELECT name as author_name, email as author_email, avatar_url as author_avatar FROM users WHERE id = ?').bind(prodRow.author_id).first<any>()
+    : null
+  const prod = { ...prodRow, author_name: authorRow?.author_name ?? null, author_email: authorRow?.author_email ?? null, author_avatar: authorRow?.author_avatar ?? null }
 
   // Ambil juga foto sampel kurasi dari seller (sample-products/...)
   let samplePhotos: any[] = []
   if (prod.author_id) {
-    const samples = await c.env.DB.prepare(`
+    const samples = await getMediaDb(c.env).prepare(`
       SELECT id, r2_key, file_name, mime_type, size_bytes, created_at
       FROM media
       WHERE uploaded_by = ? AND r2_key LIKE 'sample-products/%'
@@ -2352,12 +2929,39 @@ products.get('/admin/:id/files', rateLimit(60, 60, 'curate_files_inspect'), asyn
   }
 
   // Susun foto cover & detail
+  // Susun foto cover & detail beserta ukuran berkas asli dari media
   const galleryImages: any[] = []
+  const imageKeys: string[] = [
+    prod.cover_image_key,
+    prod.detail_image_1_key,
+    prod.detail_image_2_key,
+    prod.detail_image_3_key
+  ].filter(Boolean)
+
+  const mediaSizes = new Map<string, number>()
+  if (imageKeys.length > 0) {
+    try {
+      const placeholders = imageKeys.map(() => '?').join(',')
+      const mediaList = await getMediaDb(c.env).prepare(`
+        SELECT r2_key, size_bytes FROM media WHERE r2_key IN (${placeholders})
+      `).bind(...imageKeys).all()
+      if (mediaList?.results) {
+        mediaList.results.forEach((m: any) => {
+          if (m.r2_key && typeof m.size_bytes === 'number') {
+            mediaSizes.set(m.r2_key, m.size_bytes)
+          }
+        })
+      }
+    } catch {}
+  }
+
   if (prod.cover_image_key) {
     galleryImages.push({
       type: 'cover',
       name: 'Cover Utama (Sampul)',
       key: prod.cover_image_key,
+      size: mediaSizes.get(prod.cover_image_key) || 0,
+      size_bytes: mediaSizes.get(prod.cover_image_key) || 0,
       alt: prod.cover_image_alt || prod.title
     })
   }
@@ -2366,6 +2970,8 @@ products.get('/admin/:id/files', rateLimit(60, 60, 'curate_files_inspect'), asyn
       type: 'detail_1',
       name: 'Foto Detail 1',
       key: prod.detail_image_1_key,
+      size: mediaSizes.get(prod.detail_image_1_key) || 0,
+      size_bytes: mediaSizes.get(prod.detail_image_1_key) || 0,
       alt: prod.detail_image_1_alt || ''
     })
   }
@@ -2374,6 +2980,8 @@ products.get('/admin/:id/files', rateLimit(60, 60, 'curate_files_inspect'), asyn
       type: 'detail_2',
       name: 'Foto Detail 2',
       key: prod.detail_image_2_key,
+      size: mediaSizes.get(prod.detail_image_2_key) || 0,
+      size_bytes: mediaSizes.get(prod.detail_image_2_key) || 0,
       alt: prod.detail_image_2_alt || ''
     })
   }
@@ -2382,6 +2990,8 @@ products.get('/admin/:id/files', rateLimit(60, 60, 'curate_files_inspect'), asyn
       type: 'detail_3',
       name: 'Foto Detail 3',
       key: prod.detail_image_3_key,
+      size: mediaSizes.get(prod.detail_image_3_key) || 0,
+      size_bytes: mediaSizes.get(prod.detail_image_3_key) || 0,
       alt: prod.detail_image_3_alt || ''
     })
   }
@@ -2396,15 +3006,15 @@ products.get('/admin/:id/files', rateLimit(60, 60, 'curate_files_inspect'), asyn
   })
 })
 
-// 7. Admin preview berkas file kurasi secara langsung (Khusus Super Admin & Admin)
+// 7. Admin / Kurator preview berkas file kurasi secara langsung
 products.get('/admin/:id/files/preview', rateLimit(100, 60, 'curate_file_preview'), async (c) => {
   const user = c.get('user')
-  if (!isSuperAdminOrAdmin(user)) {
-    throw new HTTPException(403, { message: 'Akses ditolak. Fitur kurasi produk hanya untuk Super Admin dan Admin.' })
+  if (!isPartnershipOrProductManager(user)) {
+    throw new HTTPException(403, { message: 'Akses ditolak. Fitur kurasi produk hanya untuk Administrator dan Manager Kemitraan & Produk.' })
   }
 
   const targetId = c.req.param('id')
-  const prod = await c.env.DB.prepare(`
+  const prod = await getProductsDb(c.env).prepare(`
     SELECT id, file_r2_key, author_id, 
            cover_image_key, detail_image_1_key, detail_image_2_key, detail_image_3_key 
     FROM products 
@@ -2473,7 +3083,7 @@ products.get('/admin/:id/files/preview', rateLimit(100, 60, 'curate_file_preview
 
     // Validasi otorisasi: pastikan foto sampel ini benar diunggah oleh author produk (anti-object traversal)
     if (prod.author_id) {
-      const sampleMedia = await c.env.DB.prepare('SELECT id FROM media WHERE uploaded_by = ? AND r2_key = ?').bind(prod.author_id, fullPath).first()
+      const sampleMedia = await getMediaDb(c.env).prepare('SELECT id FROM media WHERE uploaded_by = ? AND r2_key = ?').bind(prod.author_id, fullPath).first()
       if (!sampleMedia) {
         throw new HTTPException(403, { message: 'Foto sampel tidak terdaftar pada produk ini.' })
       }
@@ -2487,18 +3097,25 @@ products.get('/admin/:id/files/preview', rateLimit(100, 60, 'curate_file_preview
   }
 
   if (sourceType === 'gallery') {
-    const imageKey = entryPath
+    let imageKey = entryPath
+    const match = imageKey.match(/(?:https?:\/\/[^\/]+)?(?:\/api)?\/media\/([a-zA-Z0-9.\-_]+)/i)
+    if (match) {
+      imageKey = match[1]
+    }
     if (!/^[a-zA-Z0-9.\-_]+$/.test(imageKey)) {
       throw new HTTPException(400, { message: 'Kunci gambar tidak valid.' })
     }
 
-    // Validasi otorisasi: pastikan imageKey terdaftar pada galeri produk ini
+    // Validasi otorisasi: pastikan imageKey terdaftar pada galeri produk ini (normalisasi jika tersimpan format URL)
     const allowedGalleryKeys = [
       prod.cover_image_key,
       prod.detail_image_1_key,
       prod.detail_image_2_key,
       prod.detail_image_3_key
-    ].filter(Boolean)
+    ].filter(Boolean).map(k => {
+      const m = (k as string).match(/(?:https?:\/\/[^\/]+)?(?:\/api)?\/media\/([a-zA-Z0-9.\-_]+)/i)
+      return m ? m[1] : (k as string)
+    })
 
     if (!allowedGalleryKeys.includes(imageKey)) {
       throw new HTTPException(403, { message: 'Kunci gambar tidak terdaftar pada produk ini.' })
@@ -2514,15 +3131,15 @@ products.get('/admin/:id/files/preview', rateLimit(100, 60, 'curate_file_preview
   throw new HTTPException(400, { message: 'Sumber berkas tidak dikenal.' })
 })
 
-// 8. Admin mengunduh seluruh file asli produk (Khusus Super Admin & Admin)
+// 8. Admin / Kurator mengunduh seluruh file asli produk
 products.get('/admin/:id/download-file', rateLimit(20, 60, 'curate_file_download'), async (c) => {
   const user = c.get('user')
-  if (!isSuperAdminOrAdmin(user)) {
-    throw new HTTPException(403, { message: 'Akses ditolak. Fitur kurasi produk hanya untuk Super Admin dan Admin.' })
+  if (!isPartnershipOrProductManager(user)) {
+    throw new HTTPException(403, { message: 'Akses ditolak. Fitur kurasi produk hanya untuk Administrator dan Manager Kemitraan & Produk.' })
   }
 
   const targetId = c.req.param('id')
-  const prod = await c.env.DB.prepare('SELECT id, file_r2_key, title FROM products WHERE id = ?').bind(targetId).first<{ id: string; file_r2_key: string | null; title: string }>()
+  const prod = await getProductsDb(c.env).prepare('SELECT id, file_r2_key, title FROM products WHERE id = ?').bind(targetId).first<{ id: string; file_r2_key: string | null; title: string }>()
   if (!prod || !prod.file_r2_key) {
     throw new HTTPException(404, { message: 'Berkas digital produk tidak ditemukan.' })
   }

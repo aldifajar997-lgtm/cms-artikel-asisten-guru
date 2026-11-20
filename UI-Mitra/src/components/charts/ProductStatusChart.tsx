@@ -12,8 +12,8 @@ interface ProductStatusChartProps {
   loading?: boolean;
 }
 
-// Skema warna Hub: Brand Teal, Amber, Stone Neutral
-const THEME_COLORS = ['#0D5B52', '#f59e0b', '#a8a29e', '#3D9E8F'];
+// Skema warna Hub: Brand Teal, Indigo (Kurasi), Rose (Revisi), Amber (Draf), Stone Neutral (Arsip)
+const THEME_COLORS = ['#0D5B52', '#6366f1', '#f43f5e', '#f59e0b', '#a8a29e'];
 
 export const ProductStatusChart: React.FC<ProductStatusChartProps> = ({ 
   title = "Rasio Status Katalog", 
@@ -90,19 +90,20 @@ export const ProductStatusChart: React.FC<ProductStatusChartProps> = ({
                     contentStyle={{ borderRadius: '16px', border: '1px solid #e7e5e4', boxShadow: '0 10px 25px -5px rgba(13, 91, 82, 0.08)' }}
                   />
                 )}
-                <Legend 
-                  verticalAlign="bottom" 
-                  height={36} 
-                  iconType="circle" 
-                  iconSize={8} 
-                  wrapperStyle={{ fontSize: '11px', color: '#78716c' }} 
-                  formatter={(value) => {
-                    const item = chartData.find(d => d.name === value);
-                    const count = item ? Number(item.value) || 0 : 0;
-                    const pct = total > 0 ? Math.round((count / total) * 100) : 0;
-                    return <span className="text-stone-700 font-semibold">{value} ({count} • {pct}%)</span>;
-                  }}
-                />
+                {total > 0 && (
+                  <Legend 
+                    verticalAlign="bottom" 
+                    iconType="circle" 
+                    iconSize={8} 
+                    wrapperStyle={{ fontSize: '11px', color: '#78716c', paddingTop: '8px' }} 
+                    formatter={(value) => {
+                      const item = chartData.find(d => d.name === value);
+                      const count = item ? Number(item.value) || 0 : 0;
+                      const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+                      return <span className="text-stone-700 font-semibold">{value} ({count} • {pct}%)</span>;
+                    }}
+                  />
+                )}
               </PieChart>
             </ResponsiveContainer>
 

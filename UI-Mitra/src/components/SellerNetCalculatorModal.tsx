@@ -140,6 +140,24 @@ export const SellerNetCalculatorModal: React.FC<SellerNetCalculatorModalProps> =
         {/* Modal Body */}
         <div className="p-5 sm:p-6 space-y-5 max-h-[calc(85vh-130px)] overflow-y-auto">
           
+          {/* Banner Promo Khusus Mitra (Jika Aktif) */}
+          {policy?.override && (
+            <div className="p-3.5 rounded-2xl bg-gradient-to-r from-emerald-600 via-teal-700 to-indigo-900 text-white text-xs flex items-center justify-between shadow-md border border-emerald-400/30">
+              <div className="flex items-center gap-2.5">
+                <Sparkles className="w-4 h-4 text-amber-300 fill-amber-300 shrink-0" />
+                <div>
+                  <p className="font-extrabold text-amber-300 text-[11px] uppercase tracking-wider">Promo Khusus Aktif</p>
+                  <p className="font-bold text-white text-xs">
+                    {policy.override.label} — Potongan Platform {policy.fee_percent} (Hak Anda {policy.creator_share_percent})
+                  </p>
+                </div>
+              </div>
+              <span className="hidden sm:inline-block bg-white/20 backdrop-blur-xs px-2.5 py-1 rounded-full text-[10px] font-bold border border-white/20">
+                {policy.override.waive_disbursement_fee ? 'Bebas Biaya WD' : 'Biaya WD Rp 2.500'}
+              </span>
+            </div>
+          )}
+
           {/* Card Status Kebijakan Super Admin Aktif */}
           <div className="p-3.5 rounded-2xl bg-stone-50 border border-stone-200 text-xs space-y-2">
             <div className="flex items-center justify-between">

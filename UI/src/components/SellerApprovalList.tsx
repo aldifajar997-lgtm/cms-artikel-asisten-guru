@@ -25,7 +25,9 @@ import {
   Phone,
   MessageCircle,
   Copy,
-  Check
+  Check,
+  ExternalLink,
+  MessageSquare
 } from 'lucide-react';
 import api, { handleApiError } from '../utils/api';
 import { SellerApplicant } from '../types';
@@ -33,6 +35,7 @@ import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmContext';
 import { formatDateTime } from '../utils/dateFormatter';
 import { getMediaUrl } from '../utils/mediaUrl';
+import { DEFAULT_WA_TEMPLATES, compileTemplate } from '../utils/notificationTemplate';
 
 const calculateAge = (dateStr?: string | null): number | null => {
   if (!dateStr) return null;
@@ -88,12 +91,26 @@ export const SellerApprovalList: React.FC = () => {
   const [filterStatus, setFilterStatus] = useState<'all' | 'pending' | 'approved' | 'rejected' | 'suspended'>('pending');
   const [searchQuery, setSearchQuery] = useState<string>('');
   
-  // Modal Tolak
+  // Modal Setujui & Tolak
+  const [approveModalOpen, setApproveModalOpen] = useState<boolean>(false);
+  const [selectedSellerForApprove, setSelectedSellerForApprove] = useState<SellerApplicant | null>(null);
+  const [customApproveMessage, setCustomApproveMessage] = useState<string>('');
+
   const [rejectModalOpen, setRejectModalOpen] = useState<boolean>(false);
   const [selectedSeller, setSelectedSeller] = useState<SellerApplicant | null>(null);
   const [rejectionReason, setRejectionReason] = useState<string>('');
+  const [customRejectMessage, setCustomRejectMessage] = useState<string>('');
+
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [previewModalPhoto, setPreviewModalPhoto] = useState<string | null>(null);
+
+  // State Feedback Sukses Notifikasi WhatsApp (Instant 1-Click Fallback)
+  const [waSuccessData, setWaSuccessData] = useState<{
+    phone: string;
+    message: string;
+    chat_url: string;
+    title: string;
+  } | null>(null);
 
   const getSamplePhotos = (photos: string[] | string | null | undefined): string[] => {
     if (!photos) return [];
@@ -129,26 +146,78 @@ export const SellerApprovalList: React.FC = () => {
     fetchSellers();
   }, [filterStatus]);
 
-  const handleApprove = async (seller: SellerApplicant) => {
-    const confirmed = await showConfirm(
-      'Setujui Kemitraan Kreator',
-      `Apakah Anda yakin ingin menyetujui "${seller.name || seller.email}" sebagai seller resmi? User ini akan dapat mulai mengunggah produk dan mengajukan kurasi.`
-    );
-    if (!confirmed) return;
+  // Buka Modal Persetujuan dengan Template WhatsApp yang telah terisi dan siap dicustom
+  const handleOpenApprove = (seller: SellerApplicant) => {
+    setSelectedSellerForApprove(seller);
+    const compiled = compileTemplate(DEFAULT_WA_TEMPLATES.wa_template_seller_approved, {
+      nama_mitra: seller.name || 'Bapak/Ibu Pendidik',
+      nama_toko: seller.store_name || seller.name || 'Toko Mitra',
+      email_mitra: seller.email,
+      portal_mitra_url: 'https://mitra.asisten-guru.id',
+      dashboard_mitra_url: 'https://mitra.asisten-guru.id/dashboard',
+      tanggal: new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })
+    });
+    setCustomApproveMessage(compiled);
+    setApproveModalOpen(true);
+  };
 
+  const handleConfirmApprove = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedSellerForApprove) return;
+
+    setIsSubmitting(true);
     try {
-      await api.put(`/users/sellers/${seller.id}/approve`);
-      success(`Kemitraan seller ${seller.name || seller.email} berhasil disetujui!`);
+      const res = await api.put(`/users/sellers/${selectedSellerForApprove.id}/approve`, {
+        custom_message: customApproveMessage.trim()
+      });
+      success(`Kemitraan seller ${selectedSellerForApprove.name || selectedSellerForApprove.email} berhasil disetujui!`);
+      setApproveModalOpen(false);
+
+      if (res.data?.wa_notification?.chat_url) {
+        setWaSuccessData({
+          ...res.data.wa_notification,
+          title: `Persetujuan Kemitraan: ${selectedSellerForApprove.name || selectedSellerForApprove.email}`
+        });
+      }
+
       fetchSellers();
     } catch (err) {
       showError(handleApiError(err));
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
+  // Buka Modal Penolakan dengan Template WhatsApp
   const handleOpenReject = (seller: SellerApplicant) => {
     setSelectedSeller(seller);
     setRejectionReason('');
+    const compiled = compileTemplate(DEFAULT_WA_TEMPLATES.wa_template_seller_rejected, {
+      nama_mitra: seller.name || 'Bapak/Ibu Pendidik',
+      nama_toko: seller.store_name || seller.name || 'Toko Mitra',
+      email_mitra: seller.email,
+      catatan_kurasi: '',
+      portal_mitra_url: 'https://mitra.asisten-guru.id',
+      tanggal: new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })
+    });
+    setCustomRejectMessage(compiled);
     setRejectModalOpen(true);
+  };
+
+  // Sinkronkan catatan penolakan ke pesan WhatsApp jika belum dicustom manual
+  const handleRejectionReasonChange = (newReason: string) => {
+    setRejectionReason(newReason);
+    if (selectedSeller) {
+      const compiled = compileTemplate(DEFAULT_WA_TEMPLATES.wa_template_seller_rejected, {
+        nama_mitra: selectedSeller.name || 'Bapak/Ibu Pendidik',
+        nama_toko: selectedSeller.store_name || selectedSeller.name || 'Toko Mitra',
+        email_mitra: selectedSeller.email,
+        catatan_kurasi: newReason,
+        portal_mitra_url: 'https://mitra.asisten-guru.id',
+        tanggal: new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })
+      });
+      setCustomRejectMessage(compiled);
+    }
   };
 
   const handleConfirmReject = async (e: React.FormEvent) => {
@@ -161,11 +230,20 @@ export const SellerApprovalList: React.FC = () => {
 
     setIsSubmitting(true);
     try {
-      await api.put(`/users/sellers/${selectedSeller.id}/reject`, {
-        reason: rejectionReason.trim()
+      const res = await api.put(`/users/sellers/${selectedSeller.id}/reject`, {
+        reason: rejectionReason.trim(),
+        custom_message: customRejectMessage.trim()
       });
       success(`Permohonan seller ${selectedSeller.name || selectedSeller.email} telah ditolak.`);
       setRejectModalOpen(false);
+
+      if (res.data?.wa_notification?.chat_url) {
+        setWaSuccessData({
+          ...res.data.wa_notification,
+          title: `Penolakan Kemitraan: ${selectedSeller.name || selectedSeller.email}`
+        });
+      }
+
       setSelectedSeller(null);
       fetchSellers();
     } catch (err) {
@@ -569,7 +647,7 @@ export const SellerApprovalList: React.FC = () => {
                       {status === 'pending' && (
                         <>
                           <button
-                            onClick={() => handleApprove(seller)}
+                            onClick={() => handleOpenApprove(seller)}
                             className="inline-flex items-center gap-1.5 px-4 py-2 bg-teal-600 hover:bg-teal-700 active:scale-95 text-white rounded-xl text-xs font-semibold shadow-md shadow-teal-600/20 transition-all cursor-pointer"
                           >
                             <CheckCircle2 className="w-3.5 h-3.5" />
@@ -598,7 +676,7 @@ export const SellerApprovalList: React.FC = () => {
 
                       {status === 'rejected' && (
                         <button
-                          onClick={() => handleApprove(seller)}
+                          onClick={() => handleOpenApprove(seller)}
                           className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-teal-50 hover:bg-teal-100 text-teal-700 border border-teal-200 rounded-xl text-xs font-semibold transition-all cursor-pointer"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
@@ -614,13 +692,88 @@ export const SellerApprovalList: React.FC = () => {
         )}
       </div>
 
-      {/* Modal Alasan Penolakan */}
+      {/* Modal 1: Konfirmasi & Kustomisasi WhatsApp Persetujuan Seller */}
+      {approveModalOpen && selectedSellerForApprove && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
+          <div className="bg-white w-full max-w-lg rounded-3xl p-6 shadow-2xl border border-slate-100 space-y-4">
+            <div className="flex items-center gap-3 text-teal-700">
+              <div className="w-11 h-11 rounded-2xl bg-teal-50 flex items-center justify-center">
+                <CheckCircle2 className="w-6 h-6 text-teal-600" />
+              </div>
+              <div>
+                <h3 className="font-bold text-slate-900 text-base">Setujui Kemitraan Seller</h3>
+                <p className="text-xs text-slate-500">
+                  {selectedSellerForApprove.name || selectedSellerForApprove.email} ({selectedSellerForApprove.store_name || 'Toko Mitra'})
+                </p>
+              </div>
+            </div>
+
+            <form onSubmit={handleConfirmApprove} className="space-y-4">
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl space-y-1.5 text-xs text-slate-600">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-700">Nomor WhatsApp Mitra:</span>
+                  <span className="font-mono font-bold text-slate-800">
+                    {selectedSellerForApprove.phone_number || <span className="text-amber-600 italic">Belum tercantum</span>}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-700">Email:</span>
+                  <span className="text-slate-700">{selectedSellerForApprove.email}</span>
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                    <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>Pesan Notifikasi WhatsApp (Bisa Disesuaikan)</span>
+                  </label>
+                  <span className="text-[10px] text-teal-600 font-semibold bg-teal-50 px-2 py-0.5 rounded-md">
+                    Customizable
+                  </span>
+                </div>
+                <textarea
+                  rows={6}
+                  value={customApproveMessage}
+                  onChange={(e) => setCustomApproveMessage(e.target.value)}
+                  placeholder="Ketik atau sesuaikan pesan notifikasi WhatsApp untuk calon mitra..."
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono focus:outline-none focus:ring-2 focus:ring-teal-500 focus:bg-white transition-all resize-none leading-relaxed"
+                />
+                <p className="text-[11px] text-slate-400 mt-1">
+                  💡 Anda dapat mengedit teks di atas sebelum dikirim. Sistem akan otomatis mengirimkan pesan melalui Background Worker, dan Anda juga dapat langsung membuka chat WhatsApp Web dengan 1 klik setelah persetujuan.
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setApproveModalOpen(false)}
+                  disabled={isSubmitting}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition-all cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmitting}
+                  className="px-4 py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-semibold transition-all shadow-md shadow-teal-600/20 cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>{isSubmitting ? 'Memproses...' : 'Setujui & Kirim Notifikasi'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal 2: Alasan Penolakan & Kustomisasi WhatsApp */}
       {rejectModalOpen && selectedSeller && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="bg-white w-full max-w-md rounded-3xl p-6 shadow-2xl border border-slate-100 space-y-4">
+          <div className="bg-white w-full max-w-lg rounded-3xl p-6 shadow-2xl border border-slate-100 space-y-4">
             <div className="flex items-center gap-3 text-rose-600">
-              <div className="w-10 h-10 rounded-2xl bg-rose-50 flex items-center justify-center">
-                <UserX className="w-5 h-5" />
+              <div className="w-11 h-11 rounded-2xl bg-rose-50 flex items-center justify-center">
+                <UserX className="w-6 h-6" />
               </div>
               <div>
                 <h3 className="font-bold text-slate-900 text-base">Tolak Permohonan Seller</h3>
@@ -631,19 +784,35 @@ export const SellerApprovalList: React.FC = () => {
             <form onSubmit={handleConfirmReject} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Alasan Penolakan <span className="text-rose-500">*</span>
+                  Alasan Penolakan untuk Catatan Sistem <span className="text-rose-500">*</span>
                 </label>
                 <textarea
-                  rows={4}
+                  rows={2}
                   required
                   value={rejectionReason}
-                  onChange={(e) => setRejectionReason(e.target.value)}
-                  placeholder="Contoh: Informasi rekening bank tidak cocok dengan data pendaftar, atau kelengkapan profil belum memenuhi syarat."
+                  onChange={(e) => handleRejectionReasonChange(e.target.value)}
+                  placeholder="Contoh: Informasi rekening bank tidak cocok dengan data pendaftar..."
                   className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-rose-500 focus:bg-white transition-all resize-none"
                 />
-                <p className="text-[11px] text-slate-400 mt-1">
-                  Pesan ini akan ditampilkan ke user di portal Mitra agar mereka memahami perbaikan yang dibutuhkan.
-                </p>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                    <MessageSquare className="w-3.5 h-3.5 text-rose-600" />
+                    <span>Pesan Notifikasi WhatsApp ke Calon Seller (Bisa Disesuaikan)</span>
+                  </label>
+                  <span className="text-[10px] text-rose-600 font-semibold bg-rose-50 px-2 py-0.5 rounded-md">
+                    Customizable
+                  </span>
+                </div>
+                <textarea
+                  rows={4}
+                  value={customRejectMessage}
+                  onChange={(e) => setCustomRejectMessage(e.target.value)}
+                  placeholder="Sesuaikan pesan WhatsApp untuk calon seller..."
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono focus:outline-none focus:ring-2 focus:ring-rose-500 focus:bg-white transition-all resize-none leading-relaxed"
+                />
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-2">
@@ -660,10 +829,64 @@ export const SellerApprovalList: React.FC = () => {
                   disabled={isSubmitting}
                   className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-semibold transition-all shadow-md shadow-rose-600/20 cursor-pointer disabled:opacity-50"
                 >
-                  {isSubmitting ? 'Memproses...' : 'Kirim Penolakan'}
+                  {isSubmitting ? 'Memproses...' : 'Kirim Penolakan & Notifikasi'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal 3: WhatsApp Result & Instant 1-Click Fallback Modal */}
+      {waSuccessData && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
+          <div className="bg-white w-full max-w-lg rounded-3xl p-6 shadow-2xl border border-slate-100 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+                <MessageSquare className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="font-bold text-slate-900 text-base">Notifikasi WhatsApp Siap</h3>
+                <p className="text-xs text-slate-500">{waSuccessData.title}</p>
+              </div>
+            </div>
+
+            <div className="p-3.5 bg-emerald-50/80 border border-emerald-200 rounded-2xl text-xs text-emerald-900 space-y-1">
+              <p className="font-semibold">
+                Tujuan: <span className="font-mono font-bold">{waSuccessData.phone}</span>
+              </p>
+              <p className="text-[11px] text-emerald-800">
+                Pesan telah dijadwalkan via background Cloudflare worker. Anda juga dapat membuka chat WhatsApp Web secara langsung dengan 1 klik di bawah ini:
+              </p>
+            </div>
+
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl">
+              <span className="text-[11px] font-semibold text-slate-400 block mb-1">Pratinjau Pesan:</span>
+              <p className="text-xs font-mono text-slate-700 whitespace-pre-wrap leading-relaxed max-h-40 overflow-y-auto">
+                {waSuccessData.message}
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setWaSuccessData(null)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition-all cursor-pointer"
+              >
+                Tutup
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  window.open(waSuccessData.chat_url, '_blank');
+                  setWaSuccessData(null);
+                }}
+                className="inline-flex items-center gap-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-emerald-600/20 cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Buka Chat WhatsApp Web</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

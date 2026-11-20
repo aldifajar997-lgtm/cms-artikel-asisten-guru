@@ -22,7 +22,7 @@ export function LoginMitra() {
     setError(null);
 
     try {
-      const response = await api.get('/auth/sso/hub/init');
+      const response = await api.get('/auth/sso/hub/init?app_id=mitra-asisten-guru');
       const targetUrl = response.data?.url;
       if (targetUrl && isSafeRedirectUrl(targetUrl)) {
         window.location.href = targetUrl;

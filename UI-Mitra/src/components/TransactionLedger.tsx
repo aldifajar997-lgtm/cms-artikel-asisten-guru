@@ -14,10 +14,15 @@ import {
   formatBpsToPercent 
 } from '../utils/financialCalculations';
 
-export const getPaymentMethodBadge = (method?: string | null) => {
+export const getPaymentMethodBadge = (method?: string | null): { label: string; bg: string } => {
   const m = (method || '').toLowerCase().trim();
   if (!m || m === 'other') {
     return { label: 'Online Payment', bg: 'bg-stone-50 text-stone-600 border-stone-200' };
+  }
+  if (m.startsWith('wallet+')) {
+    const sub = m.replace('wallet+', '').trim();
+    const subBadge = getPaymentMethodBadge(sub);
+    return { label: `Saldo + ${subBadge.label}`, bg: 'bg-purple-50 text-purple-700 border-purple-200' };
   }
   if (m === 'qris') {
     return { label: 'QRIS', bg: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
@@ -346,9 +351,16 @@ export const TransactionLedger: React.FC<TransactionLedgerProps> = ({
                         <span className="text-rose-600 font-semibold block">
                           -{formatCurrency(tx.admin_fee_amount)}
                         </span>
-                        <span className="text-[10px] text-stone-400 font-medium">
-                          {tx.applied_fee_bps ? formatBpsToPercent(tx.applied_fee_bps) : `${calculateFeePercentage(tx.admin_fee_amount, tx.gross_amount)}%`}
-                        </span>
+                        <div className="flex items-center justify-end gap-1 mt-0.5">
+                          {typeof tx.applied_fee_bps === 'number' && tx.applied_fee_bps < 1500 && (
+                            <span className="inline-flex px-1.5 py-0.2 rounded text-[9px] font-extrabold bg-amber-100 text-amber-900 border border-amber-200">
+                              PROMO
+                            </span>
+                          )}
+                          <span className="text-[10px] text-stone-400 font-medium">
+                            {tx.applied_fee_bps ? formatBpsToPercent(tx.applied_fee_bps) : `${calculateFeePercentage(tx.admin_fee_amount, tx.gross_amount)}%`}
+                          </span>
+                        </div>
                       </td>
 
                       {/* Net */}

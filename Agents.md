@@ -80,3 +80,12 @@ Sebelum menyatakan pekerjaan selesai atau siap deploy:
 - [ ] **Input Sanitization & Magic Bytes:** Sanitasi input rich text menggunakan DOMPurify di backend. File upload wajib dicek tipe MIME asli serta *magic bytes* header-nya sebelum disimpan ke Cloudflare R2.
 - [ ] **CORS Strict Whitelist:** Hanya izinkan origin resmi yang terdaftar di konfigurasi `ALLOWED_ORIGINS`.
 - [ ] **Testing:** Pastikan tidak ada regresi pada fitur yang sudah berjalan dengan menguji alur login, profil, dan akses data.
+
+## Aturan Wajib Graphify (Knowledge Graph)
+Proyek ini menggunakan `graphify` untuk pemetaan arsitektur dan keterhubungan file (tersimpan di `graphify-out/`).
+
+**Aturan untuk AI Agent:**
+1. **Saat Sesi Baru / Bertanya:** Setiap kali User memulai sesi baru atau bertanya tentang cara kerja/kode, Anda **WAJIB** menggunakan command `graphify query "<pertanyaan>"` atau `graphify path "<A>" "<B>"` terlebih dahulu sebelum menebak atau melakukan pencarian teks biasa (`grep`).
+2. **Saat Bekerja (Modifikasi Kode):** Setiap kali Anda selesai mengubah, menambah, atau menghapus file kode apa pun, Anda **WAJIB** menjalankan perintah `graphify update .` di terminal (tanpa perlu meminta izin) agar grafik proyek selalu *up-to-date*.
+3. Jika Anda butuh navigasi luas, baca `graphify-out/wiki/index.md` alih-alih meraba-raba struktur direktori secara manual.
+

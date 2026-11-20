@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Landmark, X, ShieldAlert, ArrowRight, CheckCircle2 } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Landmark, X, ShieldAlert, ArrowRight, CheckCircle2, Gift } from 'lucide-react';
 import { formatCurrency } from '../utils/dateFormatter';
 import api, { handleApiError } from '../utils/api';
 import { useToast } from '../context/ToastContext';
@@ -30,6 +30,17 @@ export const WithdrawalModal: React.FC<WithdrawalModalProps> = ({
     initialBankDetails || localStorage.getItem('seller_default_bank_details') || ''
   );
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      if (initialBankDetails) {
+        setBankDetails(initialBankDetails);
+      } else {
+        const cached = localStorage.getItem('seller_default_bank_details');
+        if (cached) setBankDetails(cached);
+      }
+    }
+  }, [isOpen, initialBankDetails]);
 
   if (!isOpen) return null;
 
@@ -135,7 +146,14 @@ export const WithdrawalModal: React.FC<WithdrawalModalProps> = ({
                 <ShieldAlert className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
                 <span>Pastikan nama pemilik rekening sesuai dengan identitas Anda untuk kelancaran transfer.</span>
               </p>
-              {bankDisbursementFee > 0 && (
+              {bankDisbursementFee === 0 ? (
+                <div className="mt-2.5 p-3 bg-amber-50 rounded-xl border border-amber-200 flex items-center gap-2 text-xs text-amber-900">
+                  <Gift className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    <strong>Fasilitas Promo Aktif:</strong> Bebas biaya transfer antar-bank (Gratis Rp 0). Saldo akan ditransfer utuh tanpa potongan.
+                  </span>
+                </div>
+              ) : (
                 <p className="text-[10.5px] text-stone-400 mt-1">
                   * Biaya transfer antar-bank (BI-Fast {formatCurrency(bankDisbursementFee)}) dipotong saat pencairan apabila rekening berbeda dengan bank operasional platform.
                 </p>

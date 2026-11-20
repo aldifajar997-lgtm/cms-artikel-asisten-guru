@@ -59,32 +59,76 @@ export function calculateGEOAnalysis(
     });
   }
 
-  // K2: Sumber Eksternal Otoritatif Dikutip (10 Poin)
-  const externalLinkRegex = /<a\s+(?:[^>]*?\s+)?href=(["'])(http[s]?:\/\/(?!(?:www\.)?asisten-guru\.id)[^"']+)\1/gi;
-  const externalLinksMatch = safeContent.match(externalLinkRegex);
-  const externalLinksCount = externalLinksMatch ? externalLinksMatch.length : 0;
-  if (externalLinksCount >= 2) {
+  // K2: Sumber Eksternal Otoritatif Terukur (10 Poin — Maksimal 2 Link di Luar Lisensi Gambar)
+  const withoutFigcaption = safeContent.replace(/<figcaption\b[^>]*>[\s\S]*?<\/figcaption>/gi, ' ');
+  const anchorMatches = withoutFigcaption.match(/<a\b[^>]*>[\s\S]*?<\/a>/gi) || [];
+  const externalBodyLinks: string[] = [];
+  for (const tag of anchorMatches) {
+    if (/<img\b/i.test(tag)) continue;
+    if (/\brel\s*=\s*["'][^"']*\blicense\b[^"']*["']/i.test(tag) || /\bdata-(?:license|image-credit|attribution)\b/i.test(tag)) {
+      continue;
+    }
+    const hrefMatch = tag.match(/\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+    const href = (hrefMatch?.[1] || hrefMatch?.[2] || '').trim();
+    if (!href || !/^https?:\/\//i.test(href)) continue;
+    if (/^https?:\/\/(?:asisten-guru\.id|seo\.asisten-guru\.id|mitra\.asisten-guru\.id|cms\.asisten-guru\.my\.id)(?:\/|$)/i.test(href)) {
+      continue;
+    }
+    if (/^https?:\/\/(?:[^/]*\.)?(?:creativecommons\.org|unsplash\.com|pexels\.com|pixabay\.com)\/(?:licenses|publicdomain|license|service\/license)\b/i.test(href)) {
+      continue;
+    }
+    externalBodyLinks.push(href);
+  }
+  const externalLinksCount = externalBodyLinks.length;
+  const hasAuthoritativeSource = externalBodyLinks.some((u) =>
+    /(?:\.go\.id|\.kemdikbud\.go\.id|\.kemendikdasmen\.go\.id|\.ac\.id|\.edu|\.org|doi\.org|wikipedia\.org|sciencedirect\.com|researchgate\.net|unesco\.org|who\.int|worldbank\.org)(?:\/|$)/i.test(u)
+  );
+
+  if (externalLinksCount > 2) {
+    checks.push({
+      id: 'k2',
+      label: `Terlalu Banyak Tautan Eksternal (${externalLinksCount}/2)`,
+      status: 'bad',
+      detail: `Ditemukan ${externalLinksCount} tautan eksternal pada badan teks (di luar lisensi gambar di <figcaption>). Batas maksimal adalah 2 tautan eksternal agar kredibilitas dan orisinalitas artikel tetap terjaga.`
+    });
+  } else if (externalLinksCount === 2 && hasAuthoritativeSource) {
     score += 10;
-    checks.push({ 
-      id: 'k2', 
-      label: 'Sumber Eksternal Terpercaya Dikutip', 
-      status: 'good', 
-      detail: `Ditemukan ${externalLinksCount} tautan rujukan eksternal. Sinyal sitasi kuat untuk RAG.` 
+    checks.push({
+      id: 'k2',
+      label: 'Sumber Eksternal Otoritatif Optimal (2/2)',
+      status: 'good',
+      detail: `Ditemukan ${externalLinksCount} tautan rujukan eksternal (termasuk domain resmi/ilmiah), tepat dalam batas maksimal 2 tautan.`
+    });
+  } else if (externalLinksCount === 2) {
+    score += 8;
+    checks.push({
+      id: 'k2',
+      label: 'Tautan Eksternal Optimal (Perlu Sumber Primer)',
+      status: 'good',
+      detail: `Ditemukan ${externalLinksCount} tautan luar (sesuai batas maksimal 2). Pertimbangkan menautkan ke domain primer (.go.id / .ac.id / jurnal resmi).`
+    });
+  } else if (externalLinksCount === 1 && hasAuthoritativeSource) {
+    score += 8;
+    checks.push({
+      id: 'k2',
+      label: 'Sumber Eksternal Otoritatif Tersedia (1/2)',
+      status: 'good',
+      detail: 'Ditemukan 1 tautan rujukan otoritatif. Anda dapat menambahkan maksimal 1 sumber primer lagi jika relevan (maksimal 2 link eksternal di luar lisensi gambar).'
     });
   } else if (externalLinksCount === 1) {
     score += 5;
-    checks.push({ 
-      id: 'k2', 
-      label: 'Rujukan Eksternal Terbatas', 
-      status: 'warning', 
-      detail: 'Ditemukan 1 tautan luar. Tambahkan setidaknya 1 rujukan otoritatif lagi (jurnal, regulasi, riset).' 
+    checks.push({
+      id: 'k2',
+      label: 'Rujukan Eksternal Perlu Sumber Primer (1/2)',
+      status: 'warning',
+      detail: 'Ditemukan 1 tautan luar non-primer. Tambahkan maksimal 1 rujukan otoritatif lagi (.go.id / .ac.id / regulasi) tanpa melebihi batas maksimal 2 tautan.'
     });
   } else {
-    checks.push({ 
-      id: 'k2', 
-      label: 'Belum Ada Rujukan Eksternal', 
-      status: 'warning', 
-      detail: 'Tautkan sumber primer (situs resmi/studi) agar jawaban AI menyertakan domain Anda sebagai sitasi.' 
+    checks.push({
+      id: 'k2',
+      label: 'Belum Ada Rujukan Eksternal',
+      status: 'warning',
+      detail: 'Tautkan 1–2 sumber primer otoritatif (maksimal 2 tautan eksternal di luar lisensi gambar) agar jawaban AI menyertakan domain Anda sebagai sitasi.'
     });
   }
 

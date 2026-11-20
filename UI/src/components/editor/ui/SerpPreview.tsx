@@ -71,8 +71,8 @@ export const SerpPreview: React.FC<SerpPreviewProps> = ({
             G
           </div>
           <div className="truncate">
-            <span className="font-medium text-slate-800">example.com</span>
-            <span className="text-slate-400"> › {currentCategory?.slug || 'artikel'} › {slug || generateSlug(title) || 'judul'}</span>
+            <span className="font-medium text-slate-800">asisten-guru.id</span>
+            <span className="text-slate-400"> › blog › {slug || generateSlug(title) || 'judul'}</span>
           </div>
         </div>
 

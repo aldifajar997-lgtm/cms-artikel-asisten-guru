@@ -10,6 +10,10 @@ export const errorHandler = async (err: Error, c: Context) => {
   console.error(`[ERROR] ${c.req.method} ${safeUrl} - ${safeMessage}`)
 
   if (err instanceof HTTPException) {
+    const wwwAuth = (err as any).res?.headers?.get?.('WWW-Authenticate')
+    if (wwwAuth) {
+      c.header('WWW-Authenticate', wwwAuth)
+    }
     return c.json({ error: err.message, message: err.message }, err.status)
   }
 

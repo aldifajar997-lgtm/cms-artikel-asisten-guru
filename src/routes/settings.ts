@@ -4,6 +4,7 @@ import { zValidator } from '@hono/zod-validator'
 import { Bindings, Variables } from '../types'
 import { authMiddleware, requirePermission } from '../middlewares/auth'
 import { rateLimit } from '../middlewares/rate-limit'
+import { DEFAULT_WA_TEMPLATES } from '../services/notification'
 import xss from 'xss'
 
 const settings = new Hono<{ Bindings: Bindings; Variables: Variables }>()
@@ -30,6 +31,27 @@ settings.get('/', async (c) => {
   return c.json(result, 200, {
     'Cache-Control': 'public, max-age=3600, stale-while-revalidate=7200'
   })
+})
+
+// Endpoint untuk Admin mengelola seluruh pengaturan (termasuk template WA)
+settings.get('/all', authMiddleware, requirePermission('manage_settings'), async (c) => {
+  const cacheKey = 'cache:settings_all'
+  try {
+    const cached = await c.env.KV.get(cacheKey, 'json')
+    if (cached && typeof cached === 'object') {
+      return c.json({ ...DEFAULT_WA_TEMPLATES, ...(cached as Record<string, string>) }, 200)
+    }
+  } catch {
+    // Fallback ke D1 jika KV gagal
+  }
+
+  const list = await c.env.DB.prepare('SELECT key, value FROM settings').all()
+  const result: Record<string, string> = { ...DEFAULT_WA_TEMPLATES }
+  list.results.forEach((row: any) => {
+    result[row.key] = row.value
+  })
+  c.executionCtx.waitUntil(c.env.KV.put(cacheKey, JSON.stringify(result), { expirationTtl: 86400 }).catch(() => {}))
+  return c.json(result, 200)
 })
 
 const singleSchema = z.object({
@@ -59,7 +81,15 @@ settings.put('/', authMiddleware, requirePermission('manage_settings'), rateLimi
     await c.env.DB.batch(stmts)
   }
 
-  c.executionCtx.waitUntil(c.env.KV.delete('cache:settings_public'))
+  const keysToPurge = [
+    'cache:settings_public',
+    'cache:settings_all',
+    ...Object.keys(DEFAULT_WA_TEMPLATES).map(k => `cache:wa_template:${k}`),
+    ...items.map(i => `cache:wa_template:${i.key}`)
+  ]
+  c.executionCtx.waitUntil(
+    Promise.all(Array.from(new Set(keysToPurge)).map(k => c.env.KV.delete(k).catch(() => {})))
+  )
   return c.json({ message: 'Pengaturan berhasil disimpan.' })
 })
 

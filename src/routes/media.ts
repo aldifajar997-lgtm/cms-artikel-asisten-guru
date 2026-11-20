@@ -5,8 +5,11 @@ import { HTTPException } from 'hono/http-exception'
 import { isSafeImage, getContentTypeFromMagicBytes } from '../utils/magic-bytes'
 import { rateLimit } from '../middlewares/rate-limit'
 import { runDailyGarbageCollector } from '../utils/garbage-collector'
+import { recordAdminAuditLog } from '../services/notification'
 
 const media = new Hono<{ Bindings: Bindings; Variables: Variables }>()
+
+const getMediaDb = (env: Bindings): D1Database => env.DB_MEDIA || env.DB
 
 media.get('/avatars/:r2_key', async (c) => {
   const key = c.req.param('r2_key')
@@ -139,8 +142,8 @@ media.post('/', authMiddleware, requirePermission('upload_media'), rateLimit(30,
     MAX_SIZE = 2 * 1024 * 1024
     sizeLabel = '2MB'
   } else if (uploadType === 'featured') {
-    MAX_SIZE = 5 * 1024 * 1024
-    sizeLabel = '5MB'
+    MAX_SIZE = 2 * 1024 * 1024
+    sizeLabel = '2MB'
   }
 
   if (file.size > MAX_SIZE) {
@@ -175,19 +178,22 @@ media.post('/', authMiddleware, requirePermission('upload_media'), rateLimit(30,
     httpMetadata: { contentType: detectedContentType }
   })
 
-  // Simpan ke D1
+  // Simpan ke D1 (DB_MEDIA)
   const id = crypto.randomUUID()
-  await c.env.DB.prepare(`
+  const dbMedia = getMediaDb(c.env)
+  await dbMedia.prepare(`
     INSERT INTO media (id, r2_key, file_name, mime_type, size_bytes, uploaded_by)
     VALUES (?, ?, ?, ?, ?, ?)
   `).bind(id, r2Key, cleanFileName, detectedContentType, file.size, user.id === 'super_admin' ? null : user.id).run()
 
-  // Return JSON format yang cocok dengan ekspektasi SunEditor / frontend
-  const url = `/api/media/${r2Key}`
+  // Return URL absolut resmi CMS origin agar tidak bergantung pada host portal editor (seo.asisten-guru.id)
+  const url = `https://cms.asisten-guru.my.id/api/media/${r2Key}`
   return c.json({
     result: [
       {
         url,
+        key: r2Key,
+        r2_key: r2Key,
         name: cleanFileName,
         size: file.size
       }
@@ -207,7 +213,8 @@ media.delete('/:id', authMiddleware, requirePermission('delete_media'), async (c
     })
   }
 
-  const record = await c.env.DB.prepare(
+  const dbMedia = getMediaDb(c.env)
+  const record = await dbMedia.prepare(
     'SELECT id, r2_key, uploaded_by FROM media WHERE id = ?'
   ).bind(mediaId).first<{ id: string; r2_key: string; uploaded_by: string | null }>()
 
@@ -215,18 +222,43 @@ media.delete('/:id', authMiddleware, requirePermission('delete_media'), async (c
     throw new HTTPException(404, { message: 'Berkas media tidak ditemukan.' })
   }
 
+  const dbProducts = c.env.DB_PRODUCTS || c.env.DB
+
   // PROTEKSI KONSUMEN: Cek apakah berkas ini terikat dengan produk digital yang pernah dibeli pengguna (termasuk snapshot riwayat transaksi)
-  const salesCheck = await c.env.DB.prepare(`
-    SELECT COALESCE(p.title, 'Produk Terkait') as title, COUNT(st.id) as sales_count
-    FROM sale_transactions st
-    LEFT JOIN products p ON st.product_id = p.id
-    WHERE st.purchased_file_r2_key = ? OR p.file_r2_key = ?
-    GROUP BY st.product_id
-  `).bind(record.r2_key, record.r2_key).first<{ title: string; sales_count: number }>()
+  const prodUsingFile = await dbProducts.prepare(
+    'SELECT id, title FROM products WHERE file_r2_key = ? LIMIT 1'
+  ).bind(record.r2_key).first<{ id: string; title: string }>()
+
+  const dbTransactions = c.env.DB_TRANSACTIONS || c.env.DB
+  const salesCheck = await dbTransactions.prepare(`
+    SELECT product_id, COUNT(id) as sales_count
+    FROM sale_transactions
+    WHERE purchased_file_r2_key = ? OR (? IS NOT NULL AND product_id = ?)
+    GROUP BY product_id
+  `).bind(record.r2_key, prodUsingFile?.id || null, prodUsingFile?.id || null).first<{ product_id: string; sales_count: number }>()
 
   if (salesCheck && salesCheck.sales_count > 0) {
+    let prodTitle = prodUsingFile?.title || 'Produk Terkait'
+    if (!prodUsingFile && salesCheck.product_id) {
+      const pInfo = await dbProducts.prepare('SELECT title FROM products WHERE id = ?').bind(salesCheck.product_id).first<{ title: string }>()
+      if (pInfo?.title) prodTitle = pInfo.title
+    }
     throw new HTTPException(400, {
-      message: `Berkas digital tidak dapat dimusnahkan karena terikat dengan produk "${salesCheck.title}" yang telah memiliki ${salesCheck.sales_count} transaksi pembelian. Untuk menjaga hak unduh pembeli sah, berkas ini dilindungi sistem.`
+      message: `Berkas digital tidak dapat dimusnahkan karena terikat dengan produk "${prodTitle}" yang telah memiliki ${salesCheck.sales_count} transaksi pembelian. Untuk menjaga hak unduh pembeli sah, berkas ini dilindungi sistem.`
+    })
+  }
+
+  // PROTEKSI KURASI & PRODUK AKTIF: Cegah penghapusan berkas yang sedang digunakan produk aktif / dalam antrean kurasi
+  const activeProductCheck = await dbProducts.prepare(`
+    SELECT id, title, status FROM products 
+    WHERE (file_r2_key = ? OR cover_image_key = ? OR detail_image_1_key = ? OR detail_image_2_key = ? OR detail_image_3_key = ?)
+      AND status != 'archived'
+    LIMIT 1
+  `).bind(record.r2_key, record.r2_key, record.r2_key, record.r2_key, record.r2_key).first<{ id: string; title: string; status: string }>()
+
+  if (activeProductCheck) {
+    throw new HTTPException(400, {
+      message: `Berkas media tidak dapat dimusnahkan karena sedang terpasang pada produk "${activeProductCheck.title}" (status: ${activeProductCheck.status}). Ubah atau lepaskan berkas pada produk terlebih dahulu.`
     })
   }
 
@@ -234,17 +266,36 @@ media.delete('/:id', authMiddleware, requirePermission('delete_media'), async (c
   await c.env.R2.delete(record.r2_key as string)
 
   // Bersihkan referensi (Orphaned Key Prevention) pada products dan posts
+  await dbProducts.batch([
+    dbProducts.prepare('UPDATE products SET cover_image_key = NULL WHERE cover_image_key = ?').bind(record.r2_key),
+    dbProducts.prepare('UPDATE products SET detail_image_1_key = NULL WHERE detail_image_1_key = ?').bind(record.r2_key),
+    dbProducts.prepare('UPDATE products SET detail_image_2_key = NULL WHERE detail_image_2_key = ?').bind(record.r2_key),
+    dbProducts.prepare('UPDATE products SET detail_image_3_key = NULL WHERE detail_image_3_key = ?').bind(record.r2_key),
+    dbProducts.prepare('UPDATE products SET file_r2_key = NULL WHERE file_r2_key = ?').bind(record.r2_key)
+  ]).catch(() => {})
+
   await c.env.DB.batch([
-    c.env.DB.prepare('UPDATE products SET cover_image_key = NULL WHERE cover_image_key = ?').bind(record.r2_key),
-    c.env.DB.prepare('UPDATE products SET detail_image_1_key = NULL WHERE detail_image_1_key = ?').bind(record.r2_key),
-    c.env.DB.prepare('UPDATE products SET detail_image_2_key = NULL WHERE detail_image_2_key = ?').bind(record.r2_key),
-    c.env.DB.prepare('UPDATE products SET detail_image_3_key = NULL WHERE detail_image_3_key = ?').bind(record.r2_key),
-    c.env.DB.prepare('UPDATE products SET file_r2_key = NULL WHERE file_r2_key = ?').bind(record.r2_key),
-    c.env.DB.prepare('UPDATE posts SET featured_image = NULL WHERE featured_image = ?').bind(record.r2_key),
     c.env.DB.prepare('UPDATE users SET avatar_url = NULL WHERE avatar_url = ?').bind(`/api/media/${record.r2_key}`),
-    c.env.DB.prepare('UPDATE users SET cover_url = NULL WHERE cover_url = ?').bind(`/api/media/${record.r2_key}`),
-    c.env.DB.prepare('DELETE FROM media WHERE id = ?').bind(mediaId)
+    c.env.DB.prepare('UPDATE users SET cover_url = NULL WHERE cover_url = ?').bind(`/api/media/${record.r2_key}`)
   ])
+
+  await dbMedia.prepare('DELETE FROM media WHERE id = ?').bind(mediaId).run()
+
+  const dbPosts = c.env.DB_POSTS || c.env.DB
+  const mediaPath = `/api/media/${record.r2_key}`
+  await dbPosts.batch([
+    dbPosts.prepare('UPDATE posts SET featured_image = NULL WHERE featured_image = ? OR featured_image = ?').bind(record.r2_key, mediaPath),
+    dbPosts.prepare('UPDATE posts SET author_avatar_url = NULL WHERE author_avatar_url = ?').bind(mediaPath)
+  ]).catch(() => {})
+  await dbPosts.prepare('UPDATE post_revisions SET featured_image = NULL WHERE featured_image = ? OR featured_image = ?').bind(record.r2_key, mediaPath).run().catch(() => {})
+
+  await recordAdminAuditLog(c.env, {
+    actorId: user.id,
+    action: 'delete_media',
+    targetType: 'media',
+    targetId: mediaId || record.id,
+    metadata: { r2_key: record.r2_key, uploaded_by: record.uploaded_by }
+  })
 
   return c.json({ message: 'Berkas berhasil dihapus permanen oleh Super Admin.' })
 })

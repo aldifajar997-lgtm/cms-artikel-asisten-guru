@@ -24,8 +24,7 @@
     "react-markdown": "^10.1.0",
     "recharts": "^3.10.1",
     "remark-gfm": "^4.0.1",
-    "suneditor": "^2.47.8",
-    "suneditor-react": "^3.6.1",
+    "suneditor": "3.4.1",
     "vite": "^6.2.3"
   },
   "devDependencies": {

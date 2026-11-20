@@ -1,12 +1,23 @@
 import React, { useState } from 'react';
 import { 
   LayoutDashboard, Package, History, Store, Plus, 
-  Menu, X, LogOut, ExternalLink, ShieldCheck, AlertTriangle, Palette 
+  Menu, X, LogOut, ExternalLink, ShieldCheck, AlertTriangle, Palette,
+  FileCheck, UserCheck, Bot
 } from 'lucide-react';
 import { UserProfile } from '../types';
 import { getMediaUrl } from '../utils/mediaUrl';
 
-export type ActiveTab = 'dashboard' | 'list-produk' | 'buat-produk' | 'transaksi' | 'komplain' | 'profil-toko' | 'tampilan-toko';
+export type ActiveTab = 
+  | 'dashboard' 
+  | 'list-produk' 
+  | 'buat-produk' 
+  | 'transaksi' 
+  | 'komplain' 
+  | 'profil-toko' 
+  | 'tampilan-toko'
+  | 'kurasi-produk'
+  | 'persetujuan-seller'
+  | 'integrasi-ai';
 
 interface NavigationProps {
   activeTab: ActiveTab;
@@ -16,6 +27,8 @@ interface NavigationProps {
   profile: UserProfile;
   productCount: number;
   complaintCount?: number;
+  curationCount?: number;
+  pendingSellerCount?: number;
 }
 
 export const Navigation: React.FC<NavigationProps> = ({
@@ -26,10 +39,29 @@ export const Navigation: React.FC<NavigationProps> = ({
   profile,
   productCount,
   complaintCount = 0,
+  curationCount = 0,
+  pendingSellerCount = 0,
 }) => {
   const [mobileOpen, setMobileOpen] = useState(false);
 
-  const navItems = [
+  const roles = profile.role ? profile.role.split(',').map(r => r.trim().toLowerCase()) : [];
+  const isSuperAdmin = roles.includes('super admin') || roles.includes('super_admin');
+  const isAdmin = isSuperAdmin || roles.includes('admin');
+  const isPartnershipManager = isAdmin || 
+    roles.includes('role-partnership-product') || 
+    roles.includes('partnership_manager') || 
+    roles.includes('product_manager') || 
+    roles.includes('manager kemitraan & produk') || 
+    roles.includes('kurator produk');
+  const isSuperAdminOrAdmin = isSuperAdmin || isAdmin || isPartnershipManager;
+
+  const navItems: Array<{
+    id: ActiveTab;
+    label: string;
+    icon: React.ElementType;
+    badge?: string | number;
+    badgeColor?: string;
+  }> = [
     {
       id: 'dashboard' as ActiveTab,
       label: 'Dashboard Mitra',
@@ -63,7 +95,32 @@ export const Navigation: React.FC<NavigationProps> = ({
       label: 'Profil Toko',
       icon: Store,
     },
+    {
+      id: 'integrasi-ai' as ActiveTab,
+      label: 'Integrasi AI',
+      icon: Bot,
+    },
   ];
+
+  if (isSuperAdminOrAdmin) {
+    navItems.push({
+      id: 'kurasi-produk' as ActiveTab,
+      label: 'Kurasi Produk',
+      icon: FileCheck,
+      badge: curationCount > 0 ? curationCount : undefined,
+      badgeColor: 'bg-amber-500 text-white font-bold',
+    });
+  }
+
+  if (isSuperAdmin || isPartnershipManager) {
+    navItems.push({
+      id: 'persetujuan-seller' as ActiveTab,
+      label: 'Kurasi Seller',
+      icon: UserCheck,
+      badge: pendingSellerCount > 0 ? pendingSellerCount : undefined,
+      badgeColor: 'bg-teal-600 text-white font-bold',
+    });
+  }
 
   const handleSelect = (tab: ActiveTab) => {
     onSelectTab(tab);

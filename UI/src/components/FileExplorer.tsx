@@ -31,6 +31,7 @@ import {
   Loader2
 } from 'lucide-react';
 import api, { handleApiError } from '../utils/api';
+import { getMediaUrl } from '../utils/mediaUrl';
 
 export interface FileItem {
   id: string;
@@ -63,7 +64,7 @@ interface FileExplorerProps {
     uploaded?: string;
   };
   zipEntries?: FileItem[];
-  galleryImages?: Array<{ type: string; name: string; key: string; alt?: string }>;
+  galleryImages?: Array<{ type: string; name: string; key: string; alt?: string; size?: number; size_bytes?: number }>;
   samplePhotos?: Array<{ id: string; r2_key: string; file_name: string; mime_type: string; size_bytes: number; created_at: string }>;
   malwareReport?: {
     scanned?: boolean;
@@ -102,6 +103,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   const [isLoadingPreview, setIsLoadingPreview] = useState<boolean>(false);
   const [isLoadingMedia, setIsLoadingMedia] = useState<boolean>(false);
   const [isPreviewExpanded, setIsPreviewExpanded] = useState<boolean>(false);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
   // Bersihkan URL Object blob saat komponen unmount atau saat URL blob berganti untuk mencegah memory leak
   useEffect(() => {
@@ -114,33 +116,44 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
 
   const baseUrl = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:8787/api');
 
-  // Format bytes helper
-  const formatBytes = (bytes: number) => {
-    if (bytes === 0) return '0 B';
+  // Format bytes helper yang aman dari NaN, undefined, null, dan 0
+  const formatBytes = (bytes?: number | string | null) => {
+    if (bytes === undefined || bytes === null || bytes === '') return '-';
+    const num = Number(bytes);
+    if (isNaN(num)) return '-';
+    if (num <= 0) return '0 B';
+    if (num < 1024) return `${num} B`;
     const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+    const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.floor(Math.log(num) / Math.log(k));
+    const safeIndex = Math.min(Math.max(0, i), sizes.length - 1);
+    const formatted = parseFloat((num / Math.pow(k, safeIndex)).toFixed(1));
+    return `${formatted} ${sizes[safeIndex]}`;
   };
 
   // Kumpulkan list item berdasarkan activeSection
   const currentItems = useMemo(() => {
     if (activeSection === 'gallery') {
-      return galleryImages.map((img, idx) => ({
-        id: `gallery-${idx}`,
-        name: img.name || img.key,
-        path: img.key,
-        folder: '',
-        isDirectory: false,
-        size: 0,
-        extension: img.key.split('.').pop() || 'jpg',
-        category: 'image' as const,
-        isSuspicious: false,
-        canPreview: true,
-        previewType: 'image' as const,
-        sourceType: 'gallery' as const,
-        previewUrl: `${baseUrl}/media/${img.key}`
-      }));
+      return galleryImages.map((img, idx) => {
+        const rawKey = img.key || '';
+        const match = rawKey.match(/(?:https?:\/\/[^\/]+)?(?:\/api)?\/media\/([a-zA-Z0-9.\-_\/]+)/i);
+        const cleanKey = match ? match[1].replace(/^\/+/, '') : rawKey.replace(/^https?:\/\/[^\/]+\/?/, '').replace(/^\/+/, '');
+        return {
+          id: `gallery-${idx}`,
+          name: img.name || cleanKey,
+          path: cleanKey,
+          folder: '',
+          isDirectory: false,
+          size: typeof img.size === 'number' ? img.size : (typeof img.size_bytes === 'number' ? img.size_bytes : 0),
+          extension: cleanKey.split('.').pop() || 'jpg',
+          category: 'image' as const,
+          isSuspicious: false,
+          canPreview: true,
+          previewType: 'image' as const,
+          sourceType: 'gallery' as const,
+          previewUrl: getMediaUrl(cleanKey)
+        };
+      });
     }
 
     if (activeSection === 'samples') {
@@ -158,7 +171,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
         previewType: 'image' as const,
         modifiedAt: s.created_at,
         sourceType: 'sample' as const,
-        previewUrl: `${baseUrl}/media/${s.r2_key}`
+        previewUrl: getMediaUrl(s.r2_key)
       }));
     }
 
@@ -217,14 +230,15 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
 
     const decorateItem = (item: FileItem): FileItem => {
       const matchReason = threatMap.get(item.name.toLowerCase()) || threatMap.get(item.path.toLowerCase());
-      if (matchReason) {
-        return {
-          ...item,
-          isSuspicious: true,
-          suspiciousReason: matchReason
-        };
-      }
-      return item;
+      const rawSize = typeof item.size === 'number' ? item.size : (typeof (item as any).uncompressedSize === 'number' ? (item as any).uncompressedSize : 0);
+      const rawCompressed = typeof item.compressedSize === 'number' ? item.compressedSize : (typeof (item as any).compressedSize === 'number' ? (item as any).compressedSize : undefined);
+      return {
+        ...item,
+        size: rawSize,
+        compressedSize: rawCompressed,
+        isSuspicious: Boolean(item.isSuspicious || matchReason),
+        suspiciousReason: matchReason || item.suspiciousReason
+      };
     };
 
     if (searchQuery.trim()) {
@@ -263,13 +277,26 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
 
     const folderItems: FileItem[] = Array.from(subfolderSet).map(folderName => {
       const folderPath = currentFolder ? `${currentFolder}/${folderName}` : folderName;
+      // Hitung total akumulasi ukuran berkas di dalam subfolder ini
+      let totalFolderSize = 0;
+      let totalFolderCompressed = 0;
+      zipEntries.forEach(entry => {
+        if (!entry.isDirectory && (entry.folder === folderPath || entry.folder.startsWith(folderPath + '/'))) {
+          const entrySize = typeof entry.size === 'number' ? entry.size : (typeof (entry as any).uncompressedSize === 'number' ? (entry as any).uncompressedSize : 0);
+          totalFolderSize += entrySize;
+          if (typeof entry.compressedSize === 'number') {
+            totalFolderCompressed += entry.compressedSize;
+          }
+        }
+      });
       return {
         id: `folder-${folderPath}`,
         name: folderName,
         path: folderPath,
         folder: currentFolder,
         isDirectory: true,
-        size: 0,
+        size: totalFolderSize,
+        compressedSize: totalFolderCompressed > 0 ? totalFolderCompressed : undefined,
         extension: 'folder',
         category: 'archive' as const,
         isSuspicious: false,
@@ -474,9 +501,13 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   const breadcrumbParts = currentFolder ? currentFolder.split('/') : [];
 
   return (
-    <div className="bg-white rounded-3xl border border-slate-200/90 shadow-xl overflow-hidden flex flex-col h-[750px] select-none">
+    <div className={`bg-white border border-slate-200/90 shadow-xl overflow-hidden flex flex-col select-none transition-all ${
+      isFullscreen
+        ? 'fixed inset-0 z-50 rounded-none h-screen w-screen'
+        : 'rounded-3xl h-[780px] w-full'
+    }`}>
       {/* 1. TOP WINDOW TITLEBAR (Microsoft Explorer Style) */}
-      <div className="bg-slate-900 text-white px-4 py-2.5 flex items-center justify-between border-b border-slate-800">
+      <div className="bg-slate-900 text-white px-4 py-2.5 flex items-center justify-between border-b border-slate-800 shrink-0">
         <div className="flex items-center space-x-2 text-xs font-medium">
           <HardDrive className="w-4 h-4 text-teal-400" />
           <span className="text-slate-300">File Explorer Kurasi:</span>
@@ -486,24 +517,35 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
           </span>
         </div>
 
-        {onDownloadMainFile && (
+        <div className="flex items-center gap-2">
+          {onDownloadMainFile && (
+            <button
+              onClick={onDownloadMainFile}
+              disabled={isDownloadingMainFile}
+              className="inline-flex items-center gap-1.5 px-3 py-1 bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-xs font-semibold rounded-lg shadow-sm transition-all cursor-pointer"
+              title="Unduh seluruh file asli produk untuk pemeriksaan offline"
+            >
+              {isDownloadingMainFile ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>{isDownloadingMainFile ? 'Mengunduh...' : 'Unduh Berkas Asli'}</span>
+              {mainFileMeta.size ? (
+                <span className="text-[10px] opacity-80">({formatBytes(mainFileMeta.size)})</span>
+              ) : null}
+            </button>
+          )}
+
           <button
-            onClick={onDownloadMainFile}
-            disabled={isDownloadingMainFile}
-            className="inline-flex items-center gap-1.5 px-3 py-1 bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white text-xs font-semibold rounded-lg shadow-sm transition-all cursor-pointer"
-            title="Unduh seluruh file asli produk untuk pemeriksaan offline"
+            type="button"
+            onClick={() => setIsFullscreen(!isFullscreen)}
+            className="p-1 rounded-lg hover:bg-slate-800 text-slate-300 hover:text-white transition-colors cursor-pointer"
+            title={isFullscreen ? 'Keluar dari Layar Penuh' : 'Mode Layar Penuh Monitor'}
           >
-            {isDownloadingMainFile ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Download className="w-3.5 h-3.5" />
-            )}
-            <span>{isDownloadingMainFile ? 'Mengunduh...' : 'Unduh Berkas Asli'}</span>
-            {mainFileMeta.size ? (
-              <span className="text-[10px] opacity-80">({formatBytes(mainFileMeta.size)})</span>
-            ) : null}
+            {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
-        )}
+        </div>
       </div>
 
       {/* 2. TOOLBAR & ADDRESS BAR RIBBON */}
@@ -784,11 +826,11 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                           {item.isDirectory ? 'Folder' : item.extension || 'File'}
                         </td>
                         <td className="py-2.5 px-3 text-slate-600">
-                          {item.isDirectory ? '-' : formatBytes(item.size)}
+                          {item.isDirectory ? (item.size > 0 ? formatBytes(item.size) : '-') : formatBytes(item.size)}
                         </td>
                         {activeSection === 'product_files' && (
                           <td className="py-2.5 px-3 text-slate-400 text-[11px]">
-                            {item.compressedSize ? formatBytes(item.compressedSize) : '-'}
+                            {item.compressedSize && item.compressedSize > 0 ? formatBytes(item.compressedSize) : '-'}
                           </td>
                         )}
                         <td className="py-2.5 px-3">
@@ -844,11 +886,9 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                     <span className="text-xs font-semibold text-slate-800 line-clamp-2 w-full break-all leading-tight">
                       {item.name}
                     </span>
-                    {!item.isDirectory && (
-                      <span className="text-[10px] text-slate-400 mt-1">
-                        {formatBytes(item.size)}
-                      </span>
-                    )}
+                    <span className="text-[10px] text-slate-400 mt-1">
+                      {item.isDirectory ? (item.size > 0 ? formatBytes(item.size) : 'Folder') : formatBytes(item.size)}
+                    </span>
                     {item.isSuspicious && (
                       <span className="mt-1 px-1.5 py-0.2 bg-rose-600 text-white text-[9px] font-bold rounded-md uppercase">
                         Bahaya
@@ -880,7 +920,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                       <span className="truncate">{item.name}</span>
                     </div>
                     <span className="text-slate-400 text-[11px] shrink-0 ml-2">
-                      {item.isDirectory ? 'Folder' : formatBytes(item.size)}
+                      {item.isDirectory ? (item.size > 0 ? formatBytes(item.size) : 'Folder') : formatBytes(item.size)}
                     </span>
                   </div>
                 );
@@ -1116,7 +1156,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                       {formatBytes(selectedFile.size)}
                     </span>
                   </div>
-                  {selectedFile.compressedSize && (
+                  {selectedFile.compressedSize !== undefined && selectedFile.compressedSize > 0 && (
                     <div className="flex justify-between py-0.5">
                       <span className="text-slate-400">Ukuran Terkompresi:</span>
                       <span className="font-mono text-slate-600">

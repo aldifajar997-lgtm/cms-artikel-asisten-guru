@@ -28,13 +28,23 @@ import {
   Square,
   FileBox,
   Lock,
-  Key
+  Key,
+  ChevronLeft,
+  ChevronRight,
+  Filter,
+  ArrowUpDown,
+  X,
+  ArrowLeft,
+  LayoutGrid,
+  Columns,
+  ArrowRight
 } from 'lucide-react';
 import { Product } from '../types';
 import { FileExplorer, FileItem } from './FileExplorer';
 import { formatDateTime } from '../utils/dateFormatter';
 import api, { handleApiError } from '../utils/api';
 import { getMediaUrl } from '../utils/mediaUrl';
+import { DEFAULT_WA_TEMPLATES, compileTemplate } from '../utils/notificationTemplate';
 
 // Client-side HTML Sanitizer berbasis DOMParser native (bebas dependensi eksternal, anti-XSS)
 const sanitizeHtml = (dirtyHtml?: string | null): string => {
@@ -78,9 +88,30 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
   initialProductId
 }) => {
   const [queue, setQueue] = useState<Product[]>([]);
+  const [totalCount, setTotalCount] = useState<number>(0);
+  const [totalUnfiltered, setTotalUnfiltered] = useState<number>(0);
   const [isLoadingQueue, setIsLoadingQueue] = useState<boolean>(true);
+  const [isLoadingMore, setIsLoadingMore] = useState<boolean>(false);
+  const [hasMore, setHasMore] = useState<boolean>(false);
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
+  // Navigasi Tampilan: 'queue' (Halaman 1: Antrean Lengkap) | 'detail' (Halaman 2: Workspace Kurasi & File Explorer Layar Penuh)
+  const [curationView, setCurationView] = useState<'queue' | 'detail'>(initialProductId ? 'detail' : 'queue');
+  // Mode Tata Letak: 'focused' (2 Halaman Penuh - Default) | 'split' (Mode Berdampingan Kiri-Kanan)
+  const [displayMode, setDisplayMode] = useState<'focused' | 'split'>('focused');
+
+  useEffect(() => {
+    if (initialProductId) {
+      setSelectedProductId(initialProductId);
+      setCurationView('detail');
+    }
+  }, [initialProductId]);
+
+  // Filter & Urutan Antrean
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [debouncedSearch, setDebouncedSearch] = useState<string>('');
+  const [selectedCategory, setSelectedCategory] = useState<string>('all');
+  const [selectedSort, setSelectedSort] = useState<'oldest' | 'newest' | 'price_desc' | 'price_asc'>('oldest');
+  const [categories, setCategories] = useState<{ id: string; name: string }[]>([]);
 
   // Detail inspection state
   const [inspectionData, setInspectionData] = useState<any | null>(null);
@@ -104,18 +135,43 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
   const [isSubmittingAction, setIsSubmittingAction] = useState<boolean>(false);
   const [feedbackMessage, setFeedbackMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  // State Notifikasi WhatsApp Kustom & Pratinjau 1-Click
+  const [customWaMessage, setCustomWaMessage] = useState<string>('');
+  const [waSuccessData, setWaSuccessData] = useState<{
+    phone: string;
+    message: string;
+    chat_url: string;
+    title: string;
+  } | null>(null);
+
   const baseUrl = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:8787/api');
 
-  // Quick Action Helpers untuk Kurator
-  const openRevisionModalWithNote = (suggestedNote: string) => {
-    setModalMode('revision');
-    setReviewNotes(suggestedNote);
-  };
+  // Ambil daftar kategori produk untuk filter antrean
+  useEffect(() => {
+    let isCurrent = true;
+    const fetchCategories = async () => {
+      try {
+        const res = await api.get('/categories?type=product&limit=100&offset=0');
+        if (isCurrent && res.data?.data) {
+          setCategories(res.data.data.map((c: any) => ({ id: c.id, name: c.name })));
+        }
+      } catch {
+        // Fallback hening jika endpoint kategori terkendala
+      }
+    };
+    fetchCategories();
+    return () => {
+      isCurrent = false;
+    };
+  }, []);
 
-  const openRejectModalWithNote = (suggestedNote: string) => {
-    setModalMode('reject');
-    setReviewNotes(suggestedNote);
-  };
+  // Debounce search query agar tidak membebani browser dan server saat mengetik
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchQuery.trim());
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
 
   const toggleSopCheck = (key: string) => {
     setSopChecks(prev => ({ ...prev, [key]: !prev[key] }));
@@ -162,21 +218,57 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
     openRevisionModalWithNote(compiledNote);
   };
 
-  // Fetch antrean kurasi dengan prioritas auto-select
-  const fetchQueue = async (targetSelectId?: string | null) => {
-    setIsLoadingQueue(true);
-    try {
-      const res = await api.get('/products/admin/curation-queue');
-      const items: Product[] = res.data?.data || [];
-      setQueue(items);
+  // Fetch antrean kurasi dengan dukungan paginasi, filter server-side, dan auto-select
+  const fetchQueue = async (targetSelectId?: string | null, isReset = true) => {
+    if (isReset) {
+      setIsLoadingQueue(true);
+    } else {
+      setIsLoadingMore(true);
+    }
 
-      if (items.length > 0) {
+    try {
+      const currentOffset = isReset ? 0 : queue.length;
+      const limit = 30;
+      const params: Record<string, any> = {
+        limit,
+        offset: currentOffset,
+        sort: selectedSort
+      };
+      if (debouncedSearch) {
+        params.search = debouncedSearch;
+      }
+      if (selectedCategory && selectedCategory !== 'all') {
+        params.category_id = selectedCategory;
+      }
+
+      const res = await api.get('/products/admin/curation-queue', { params });
+      const items: Product[] = res.data?.data || [];
+      const total = typeof res.data?.total === 'number' ? res.data.total : items.length;
+      const grandTotal = typeof res.data?.total_unfiltered === 'number' ? res.data.total_unfiltered : total;
+      const more = Boolean(res.data?.has_more ?? (currentOffset + items.length < total));
+
+      setTotalCount(total);
+      setTotalUnfiltered(grandTotal);
+      setHasMore(more);
+
+      let updatedQueue: Product[];
+      if (isReset) {
+        updatedQueue = items;
+        setQueue(items);
+      } else {
+        const existingIds = new Set(queue.map(p => p.id));
+        const uniqueNew = items.filter(p => !existingIds.has(p.id));
+        updatedQueue = [...queue, ...uniqueNew];
+        setQueue(updatedQueue);
+      }
+
+      if (updatedQueue.length > 0) {
         const preferredId = targetSelectId || selectedProductId || initialProductId;
-        const exists = items.some(p => p.id === preferredId);
+        const exists = updatedQueue.some(p => p.id === preferredId);
         if (exists && preferredId) {
           setSelectedProductId(preferredId);
-        } else {
-          setSelectedProductId(items[0].id);
+        } else if (isReset || !selectedProductId) {
+          setSelectedProductId(updatedQueue[0].id);
         }
       } else {
         setSelectedProductId(null);
@@ -189,12 +281,14 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
       });
     } finally {
       setIsLoadingQueue(false);
+      setIsLoadingMore(false);
     }
   };
 
+  // Muat ulang saat filter/sorting berubah
   useEffect(() => {
-    fetchQueue(initialProductId);
-  }, [initialProductId]);
+    fetchQueue(initialProductId, true);
+  }, [debouncedSearch, selectedCategory, selectedSort, initialProductId]);
 
   // Fetch detail files & metadata saat selectedProductId berganti (dengan guard anti-race condition)
   useEffect(() => {
@@ -245,22 +339,63 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
 
   const selectedProduct = queue.find(p => p.id === selectedProductId) || inspectionData?.product;
 
-  const filteredQueue = queue.filter(p => {
-    if (!searchQuery.trim()) return true;
-    const q = searchQuery.toLowerCase();
-    return (
-      p.title.toLowerCase().includes(q) ||
-      (p.author_name && p.author_name.toLowerCase().includes(q)) ||
-      (p.slug && p.slug.toLowerCase().includes(q))
-    );
-  });
-
   const formatPrice = (price: number) => {
     return new Intl.NumberFormat('id-ID', {
       style: 'currency',
       currency: 'IDR',
       minimumFractionDigits: 0
     }).format(price);
+  };
+
+  // Quick Action Helpers dengan Notifikasi WhatsApp Siap Dikustomisasi
+  const openApproveModal = () => {
+    if (!selectedProduct) return;
+    const initialMsg = compileTemplate(DEFAULT_WA_TEMPLATES.wa_template_product_approved, {
+      nama_mitra: selectedProduct.author_name || 'Bapak/Ibu Pendidik',
+      nama_toko: selectedProduct.author_name || 'Toko Mitra',
+      judul_produk: selectedProduct.title || 'Produk Edukasi',
+      harga_produk: formatPrice(selectedProduct.price),
+      url_produk: `https://asisten-guru.id/p/${selectedProduct.slug}`,
+      portal_mitra_url: 'https://mitra.asisten-guru.id',
+      dashboard_mitra_url: 'https://mitra.asisten-guru.id/dashboard',
+      tanggal: new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })
+    });
+    setCustomWaMessage(initialMsg);
+    setModalMode('approve');
+  };
+
+  const openRevisionModalWithNote = (suggestedNote: string) => {
+    const initialMsg = compileTemplate(DEFAULT_WA_TEMPLATES.wa_template_product_revision, {
+      nama_mitra: selectedProduct?.author_name || 'Bapak/Ibu Pendidik',
+      nama_toko: selectedProduct?.author_name || 'Toko Mitra',
+      judul_produk: selectedProduct?.title || 'Produk Edukasi',
+      catatan_kurasi: suggestedNote,
+      portal_mitra_url: 'https://mitra.asisten-guru.id',
+      tanggal: new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })
+    });
+    setCustomWaMessage(initialMsg);
+    setReviewNotes(suggestedNote);
+    setModalMode('revision');
+  };
+
+  const openRejectModalWithNote = (suggestedNote: string) => {
+    setReviewNotes(suggestedNote);
+    setModalMode('reject');
+  };
+
+  const handleReviewNotesChange = (newNote: string) => {
+    setReviewNotes(newNote);
+    if (modalMode === 'revision' && selectedProduct) {
+      const updatedMsg = compileTemplate(DEFAULT_WA_TEMPLATES.wa_template_product_revision, {
+        nama_mitra: selectedProduct.author_name || 'Bapak/Ibu Pendidik',
+        nama_toko: selectedProduct.author_name || 'Toko Mitra',
+        judul_produk: selectedProduct.title || 'Produk Edukasi',
+        catatan_kurasi: newNote,
+        portal_mitra_url: 'https://mitra.asisten-guru.id',
+        tanggal: new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })
+      });
+      setCustomWaMessage(updatedMsg);
+    }
   };
 
   const [isDownloadingMainFile, setIsDownloadingMainFile] = useState<boolean>(false);
@@ -334,20 +469,35 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
 
     try {
       if (modalMode === 'approve') {
-        await api.put(`/products/admin/${selectedProductId}/approve`);
+        const res = await api.put(`/products/admin/${selectedProductId}/approve`, {
+          custom_message: customWaMessage.trim()
+        });
         setFeedbackMessage({
           type: 'success',
           text: `Produk "${selectedProduct?.title || ''}" berhasil disetujui dan langsung terbit di etalase marketplace!`
         });
+        if (res.data?.wa_notification?.chat_url) {
+          setWaSuccessData({
+            ...res.data.wa_notification,
+            title: `Penerbitan Produk: ${selectedProduct?.title || ''}`
+          });
+        }
       } else if (modalMode === 'revision') {
-        await api.put(`/products/admin/${selectedProductId}/request-revision`, {
+        const res = await api.put(`/products/admin/${selectedProductId}/request-revision`, {
           review_notes: trimmedNotes,
-          notes: trimmedNotes
+          notes: trimmedNotes,
+          custom_message: customWaMessage.trim()
         });
         setFeedbackMessage({
           type: 'success',
           text: 'Catatan permintaan revisi telah dikirim ke seller.'
         });
+        if (res.data?.wa_notification?.chat_url) {
+          setWaSuccessData({
+            ...res.data.wa_notification,
+            title: `Permintaan Revisi: ${selectedProduct?.title || ''}`
+          });
+        }
       } else if (modalMode === 'reject') {
         await api.put(`/products/admin/${selectedProductId}/reject`, {
           review_notes: trimmedNotes,
@@ -362,29 +512,295 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
       setModalMode(null);
       setReviewNotes('');
 
-      // Hitung item berikutnya dari antrean agar workspace langsung menampilkan produk berikutnya
+      // Optimistic Update: Langsung hapus produk dari antrean lokal (0ms freeze)
+      const currentIndex = queue.findIndex(p => p.id === selectedProductId);
       const remainingItems = queue.filter(p => p.id !== selectedProductId);
-      const nextSelectId = remainingItems[0]?.id || null;
+      const nextProduct = queue[currentIndex + 1] || remainingItems[0] || null;
+      const nextSelectId = nextProduct?.id || null;
 
-      setSelectedProductId(nextSelectId);
-      setInspectionData(null);
+      setQueue(remainingItems);
+      setTotalCount(prev => Math.max(0, prev - 1));
+      setTotalUnfiltered(prev => Math.max(0, prev - 1));
+      if (nextSelectId) {
+        setSelectedProductId(nextSelectId);
+        setInspectionData(null);
+        // Jika sisa item di antrean lokal mulai sedikit (<= 3) dan server masih memiliki data, muat batch berikutnya
+        if (remainingItems.length <= 3 && hasMore && !isLoadingMore) {
+          fetchQueue(nextSelectId, false);
+        }
+      } else {
+        setSelectedProductId(null);
+        setInspectionData(null);
+        setCurationView('queue');
+      }
 
-      // Refresh antrean dengan target nextSelectId
-      await fetchQueue(nextSelectId);
       if (onProductCurated) onProductCurated();
     } catch (err: any) {
       console.error('Gagal memproses kurasi:', err);
       setFeedbackMessage({
         type: 'error',
-        text: 'Gagal memproses tindakan kurasi. ' + handleApiError(err)
+        text: handleApiError(err) || 'Gagal memproses tindakan kurasi.'
       });
+      // Segarkan antrean jika terjadi benturan konkurensi (409 Conflict)
+      await fetchQueue(null, true);
     } finally {
       setIsSubmittingAction(false);
     }
   };
 
+  // Render Filter Bar Bersama (Search + Kategori + Sort)
+  const renderFilterBar = () => (
+    <div className="space-y-2.5">
+      <div className="flex flex-col sm:flex-row gap-2.5">
+        {/* Search Input */}
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            placeholder="Cari judul produk, nama seller, email, slug..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            className="w-full pl-9 pr-8 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-teal-500 transition-all"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-600 rounded-full cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        {/* Dropdown Kategori & Sort */}
+        <div className="grid grid-cols-2 sm:flex items-center gap-2">
+          <div className="relative">
+            <select
+              value={selectedCategory}
+              onChange={(e) => setSelectedCategory(e.target.value)}
+              className="w-full sm:w-44 py-2.5 pl-3 pr-7 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500 appearance-none truncate cursor-pointer"
+            >
+              <option value="all">Semua Kategori</option>
+              {categories.map(cat => (
+                <option key={cat.id} value={cat.id}>{cat.name}</option>
+              ))}
+            </select>
+            <Filter className="w-3 h-3 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          </div>
+
+          <div className="relative">
+            <select
+              value={selectedSort}
+              onChange={(e) => setSelectedSort(e.target.value as any)}
+              className="w-full sm:w-44 py-2.5 pl-3 pr-7 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500 appearance-none truncate cursor-pointer"
+            >
+              <option value="oldest">Terlama (Prioritas SLA)</option>
+              <option value="newest">Terbaru Diajukan</option>
+              <option value="price_desc">Harga Tertinggi</option>
+              <option value="price_asc">Harga Terendah</option>
+            </select>
+            <ArrowUpDown className="w-3 h-3 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          </div>
+        </div>
+      </div>
+
+      {/* Sub-status filter info */}
+      <div className="flex items-center justify-between text-xs text-slate-500 px-0.5">
+        <span>
+          Menampilkan <strong>{queue.length}</strong> dari <strong>{totalCount}</strong> antrean
+          {(debouncedSearch || selectedCategory !== 'all') && ' (hasil terfilter)'}
+        </span>
+        {(debouncedSearch || selectedCategory !== 'all') && (
+          <button
+            type="button"
+            onClick={() => {
+              setSearchQuery('');
+              setSelectedCategory('all');
+            }}
+            className="text-xs text-teal-600 hover:text-teal-700 font-semibold cursor-pointer"
+          >
+            Reset Filter
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+  // Render Halaman 1: Grid Antrean Kurasi Lengkap (Full-Width Responsive Cards)
+  const renderQueueGrid = () => (
+    <div className="space-y-6">
+      {/* Filter Card Container */}
+      <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm p-5 space-y-4">
+        <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+          <div className="flex items-center gap-2.5">
+            <FileCheck className="w-5 h-5 text-teal-600" />
+            <div>
+              <h2 className="font-bold text-slate-800 text-sm leading-tight">Daftar Antrean Kurasi Produk</h2>
+              <p className="text-[11px] text-slate-400">Pilih salah satu produk di bawah untuk membuka halaman kurasi layar penuh</p>
+            </div>
+          </div>
+          <span className="px-3 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-800 inline-block shadow-2xs">
+            {totalUnfiltered} Menunggu Kurasi
+          </span>
+        </div>
+
+        {renderFilterBar()}
+      </div>
+
+      {/* Grid Kartu Produk */}
+      {isLoadingQueue ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+          {[1, 2, 3, 4, 5, 6].map((n) => (
+            <div key={n} className="bg-white rounded-3xl border border-slate-200/80 p-5 space-y-4 animate-pulse">
+              <div className="flex items-start gap-4">
+                <div className="w-20 h-20 rounded-2xl bg-slate-200 shrink-0" />
+                <div className="flex-1 space-y-2">
+                  <div className="w-16 h-4 bg-slate-200 rounded-md" />
+                  <div className="w-full h-4 bg-slate-200 rounded-md" />
+                  <div className="w-24 h-3 bg-slate-200 rounded-md" />
+                </div>
+              </div>
+              <div className="w-full h-10 bg-slate-200 rounded-xl" />
+            </div>
+          ))}
+        </div>
+      ) : queue.length === 0 ? (
+        <div className="p-16 text-center bg-white rounded-3xl border border-dashed border-slate-200 text-slate-400 space-y-3">
+          <CheckCircle2 className="w-12 h-12 text-teal-400 mx-auto" />
+          <h3 className="text-base font-bold text-slate-700">Tidak ada produk dalam antrean</h3>
+          <p className="text-xs text-slate-400 max-w-md mx-auto">
+            {debouncedSearch || selectedCategory !== 'all'
+              ? 'Tidak ada produk yang cocok dengan kata kunci atau filter aktif saat ini.'
+              : 'Seluruh pengajuan kurasi produk mitra telah selesai diproses. Kerja bagus!'}
+          </p>
+        </div>
+      ) : (
+        <>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+            {queue.map((item) => {
+              const coverUrl = getMediaUrl(item.cover_image_key);
+              const isStale = item.submitted_for_review_at && (Date.now() - new Date(item.submitted_for_review_at).getTime()) > 48 * 3600 * 1000;
+              const catName = categories.find(c => c.id === item.category_id)?.name || 'Kategori Umum';
+
+              return (
+                <div
+                  key={item.id}
+                  onClick={() => {
+                    setSelectedProductId(item.id);
+                    setCurationView('detail');
+                    setActiveTab('explorer');
+                  }}
+                  className="bg-white rounded-3xl border border-slate-200/90 hover:border-teal-400 hover:shadow-xl hover:shadow-teal-900/5 transition-all duration-200 p-5 flex flex-col justify-between group cursor-pointer"
+                >
+                  <div className="space-y-4">
+                    <div className="flex items-start gap-4">
+                      {/* Thumbnail Cover */}
+                      <div className="w-20 h-20 rounded-2xl bg-slate-100 overflow-hidden shrink-0 border border-slate-100 flex items-center justify-center relative">
+                        {coverUrl ? (
+                          <img
+                            src={coverUrl}
+                            alt={item.title}
+                            loading="lazy"
+                            decoding="async"
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                          />
+                        ) : (
+                          <ShoppingBag className="w-8 h-8 text-slate-300" />
+                        )}
+                        {isStale && (
+                          <span
+                            title="Menunggu kurasi lebih dari 48 jam (Prioritas SLA)"
+                            className="absolute top-2 right-2 w-3 h-3 rounded-full bg-rose-500 ring-2 ring-white animate-pulse"
+                          />
+                        )}
+                      </div>
+
+                      {/* Info Singkat */}
+                      <div className="flex-1 min-w-0 space-y-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-100 text-slate-600 truncate max-w-[140px]">
+                            {catName}
+                          </span>
+                          {isStale && (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-100 text-rose-700">
+                              SLA &gt; 48 Jam
+                            </span>
+                          )}
+                        </div>
+                        <h3 className="text-sm font-bold text-slate-800 group-hover:text-teal-700 transition line-clamp-2 leading-snug">
+                          {item.title}
+                        </h3>
+                        <div className="flex items-center gap-1.5 text-xs text-slate-500 truncate">
+                          <User className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <span className="truncate">{item.author_name || item.author_email || 'Seller Mitra'}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Harga & Waktu Pengajuan */}
+                    <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
+                      <div>
+                        <span className="text-[10px] text-slate-400 block font-medium">Harga Produk</span>
+                        <span className="text-base font-extrabold text-teal-700">
+                          {formatPrice(item.price)}
+                        </span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-[10px] text-slate-400 block font-medium">Diajukan</span>
+                        <span className="text-xs text-slate-600 font-medium">
+                          {item.submitted_for_review_at ? formatDateTime(item.submitted_for_review_at, false) : '-'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Primary CTA Button */}
+                  <div className="pt-4 mt-2">
+                    <button
+                      type="button"
+                      className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold shadow-sm shadow-teal-600/20 group-hover:bg-teal-700 transition-all cursor-pointer"
+                    >
+                      <span>Periksa & Kurasi Berkas</span>
+                      <ArrowRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Muat Lebih Banyak */}
+          {hasMore ? (
+            <div className="pt-4 text-center">
+              <button
+                type="button"
+                onClick={() => fetchQueue(null, false)}
+                disabled={isLoadingMore}
+                className="py-3 px-6 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 rounded-2xl text-xs font-bold shadow-xs transition-all inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                {isLoadingMore ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin text-teal-600" />
+                    <span>Memuat batch produk berikutnya...</span>
+                  </>
+                ) : (
+                  <span>Muat Lebih Banyak ({totalCount - queue.length} tersisa di antrean)</span>
+                )}
+              </button>
+            </div>
+          ) : queue.length > 0 ? (
+            <div className="py-4 text-center text-xs text-slate-400 font-medium">
+              Semua {queue.length} antrean produk telah ditampilkan
+            </div>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+    <div className="max-w-[1600px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
       {/* 1. TOP HEADER & METRICS */}
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
         <div>
@@ -393,21 +809,56 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
             <span>Gerbang Kurasi & Moderasi Konten Seller</span>
           </div>
           <h1 className="text-2xl sm:text-3xl font-bold text-slate-800 tracking-tight">
-            Kurasi Produk Digital
+            {displayMode === 'focused' && curationView === 'detail' && selectedProduct
+              ? 'Workspace Kurasi Produk'
+              : 'Kurasi Produk Digital'}
           </h1>
           <p className="text-sm text-slate-500 mt-1 max-w-2xl">
-            Inspeksi struktur berkas arsip (ZIP/PDF), pastikan kelengkapan materi ajar, deteksi file berisiko, dan tentukan kelayakan tayang di marketplace.
+            {displayMode === 'focused' && curationView === 'detail' && selectedProduct
+              ? 'Inspeksi berkas secara penuh, verifikasi keaslian materi ajar, pantau SOP, dan terbitkan produk seller.'
+              : 'Inspeksi struktur berkas arsip (ZIP/PDF), pastikan kelengkapan materi ajar, deteksi file berisiko, dan tentukan kelayakan tayang di marketplace.'}
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          {/* Switcher Mode: 2 Halaman Penuh vs Berdampingan */}
+          <div className="inline-flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs">
+            <button
+              type="button"
+              onClick={() => setDisplayMode('focused')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition-all cursor-pointer ${
+                displayMode === 'focused'
+                  ? 'bg-white text-slate-800 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+              title="Mode 2 Halaman Penuh: Halaman antrean luas lalu klik untuk masuk ke halaman kurasi layar penuh yang sangat lega"
+            >
+              <LayoutGrid className="w-3.5 h-3.5 text-teal-600" />
+              <span>2 Halaman Penuh</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDisplayMode('split')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold transition-all cursor-pointer ${
+                displayMode === 'split'
+                  ? 'bg-white text-slate-800 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+              title="Mode Berdampingan: Tampilkan daftar antrean di kiri dan kurasi di kanan"
+            >
+              <Columns className="w-3.5 h-3.5 text-slate-500" />
+              <span>Berdampingan</span>
+            </button>
+          </div>
+
           <button
-            onClick={() => fetchQueue()}
-            disabled={isLoadingQueue}
-            className="inline-flex items-center gap-2 px-4 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold shadow-xs transition-all cursor-pointer"
+            onClick={() => fetchQueue(selectedProductId, true)}
+            disabled={isLoadingQueue || isLoadingMore}
+            className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold shadow-xs transition-all cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isLoadingQueue ? 'animate-spin text-teal-600' : ''}`} />
-            <span>Segarkan Antrean</span>
+            <span>Segarkan</span>
           </button>
         </div>
       </div>
@@ -436,125 +887,383 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
         </div>
       )}
 
-      {/* 2. SPLIT LAYOUT: QUEUE LIST (Kiri) + CURATION WORKSPACE (Kanan) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* KOLOM KIRI: DAFTAR ANTREAN PRODUK (4 Kolom) */}
-        <div className="lg:col-span-4 bg-white rounded-3xl border border-slate-200/90 shadow-sm p-4 space-y-4">
+      {/* 2. DYNAMIC CONTENT: FOCUSED (2 HALAMAN PENUH) ATAU SPLIT (BERDAMPINGAN) */}
+      {displayMode === 'focused' && curationView === 'queue' ? (
+        /* HALAMAN 1: DAFTAR ANTREAN KURASI PENUH (GRID RESPONSIVE 3-KOLOM) */
+        renderQueueGrid()
+      ) : (
+        /* WORKSPACE KURASI (HALAMAN 2 ATAU MODE SPLIT) */
+        <div className={displayMode === 'split' ? "grid grid-cols-1 lg:grid-cols-12 gap-6 items-start" : "w-full"}>
+          {displayMode === 'split' && (
+            <div className="lg:col-span-4 bg-white rounded-3xl border border-slate-200/90 shadow-sm p-4 space-y-3.5">
+          {/* Header Antrean */}
           <div className="flex items-center justify-between border-b border-slate-100 pb-3">
             <div className="flex items-center gap-2">
               <FileCheck className="w-5 h-5 text-teal-600" />
-              <h2 className="font-bold text-slate-800 text-sm">Antrean Kurasi</h2>
+              <div>
+                <h2 className="font-bold text-slate-800 text-sm leading-tight">Antrean Kurasi</h2>
+                <span className="text-[10px] text-slate-400">Moderasi Seller</span>
+              </div>
             </div>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
-              {queue.length} Menunggu
-            </span>
+            <div className="text-right">
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800 inline-block">
+                {totalUnfiltered} Menunggu
+              </span>
+            </div>
           </div>
 
-          {/* Search Queue */}
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              placeholder="Cari judul atau nama seller..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-teal-500 transition-all"
-            />
+          {/* Filter Bar: Search + Category + Sort */}
+          <div className="space-y-2">
+            {/* Search Input */}
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                placeholder="Cari judul, seller, slug..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full pl-9 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-teal-500 transition-all"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-600 rounded-full cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            {/* Dropdown Kategori & Sort */}
+            <div className="grid grid-cols-2 gap-2">
+              <div className="relative">
+                <select
+                  value={selectedCategory}
+                  onChange={(e) => setSelectedCategory(e.target.value)}
+                  className="w-full py-1.5 pl-2 pr-6 bg-slate-50 border border-slate-200 rounded-xl text-[11px] font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500 appearance-none truncate cursor-pointer"
+                >
+                  <option value="all">Semua Kategori</option>
+                  {categories.map(cat => (
+                    <option key={cat.id} value={cat.id}>{cat.name}</option>
+                  ))}
+                </select>
+                <Filter className="w-3 h-3 text-slate-400 absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+              </div>
+
+              <div className="relative">
+                <select
+                  value={selectedSort}
+                  onChange={(e) => setSelectedSort(e.target.value as any)}
+                  className="w-full py-1.5 pl-2 pr-6 bg-slate-50 border border-slate-200 rounded-xl text-[11px] font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500 appearance-none truncate cursor-pointer"
+                >
+                  <option value="oldest">Terlama (Prioritas)</option>
+                  <option value="newest">Terbaru Diajukan</option>
+                  <option value="price_desc">Harga Tertinggi</option>
+                  <option value="price_asc">Harga Terendah</option>
+                </select>
+                <ArrowUpDown className="w-3 h-3 text-slate-400 absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+              </div>
+            </div>
+
+            {/* Sub-status filter info */}
+            <div className="flex items-center justify-between text-[11px] text-slate-500 px-0.5">
+              <span>
+                Menampilkan <strong>{queue.length}</strong> dari <strong>{totalCount}</strong>
+                {(debouncedSearch || selectedCategory !== 'all') && ' (terfilter)'}
+              </span>
+              {(debouncedSearch || selectedCategory !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setSelectedCategory('all');
+                  }}
+                  className="text-[10px] text-teal-600 hover:text-teal-700 font-semibold cursor-pointer"
+                >
+                  Reset Filter
+                </button>
+              )}
+            </div>
           </div>
 
           {/* List Card Antrean */}
-          <div className="space-y-2.5 max-h-[620px] overflow-y-auto pr-1">
+          <div className="space-y-2.5 max-h-[600px] overflow-y-auto pr-1">
             {isLoadingQueue ? (
               <div className="py-12 text-center text-xs text-slate-400 animate-pulse space-y-2">
                 <Clock className="w-8 h-8 text-amber-400 mx-auto animate-spin" />
                 <p>Memuat antrean kurasi produk...</p>
               </div>
-            ) : filteredQueue.length === 0 ? (
+            ) : queue.length === 0 ? (
               <div className="p-8 text-center bg-slate-50 rounded-2xl border border-dashed border-slate-200 text-slate-400 space-y-2">
                 <CheckCircle2 className="w-8 h-8 text-teal-400 mx-auto" />
                 <p className="text-xs font-semibold text-slate-600">Tidak ada produk dalam antrean</p>
                 <p className="text-[11px] text-slate-400">
-                  Seluruh pengajuan kurasi produk mitra telah selesai diproses.
+                  {debouncedSearch || selectedCategory !== 'all'
+                    ? 'Tidak ada produk yang cocok dengan filter aktif saat ini.'
+                    : 'Seluruh pengajuan kurasi produk mitra telah selesai diproses.'}
                 </p>
               </div>
             ) : (
-              filteredQueue.map((item) => {
-                const isSelected = item.id === selectedProductId;
-                const coverUrl = getMediaUrl(item.cover_image_key);
+              <>
+                {queue.map((item) => {
+                  const isSelected = item.id === selectedProductId;
+                  const coverUrl = getMediaUrl(item.cover_image_key);
+                  const isStale = item.submitted_for_review_at && (Date.now() - new Date(item.submitted_for_review_at).getTime()) > 48 * 3600 * 1000;
 
-                return (
-                  <div
-                    key={item.id}
-                    onClick={() => {
-                      setSelectedProductId(item.id);
-                      setActiveTab('explorer');
-                    }}
-                    className={`p-3.5 rounded-2xl border transition-all cursor-pointer relative group flex gap-3 ${
-                      isSelected
-                        ? 'bg-teal-50/70 border-teal-500 shadow-md ring-2 ring-teal-500/20'
-                        : 'bg-white border-slate-200/80 hover:bg-slate-50 hover:border-slate-300'
-                    }`}
-                  >
-                    {/* Thumbnail Cover */}
-                    <div className="w-16 h-16 rounded-xl bg-slate-100 overflow-hidden shrink-0 border border-slate-100 flex items-center justify-center">
-                      {coverUrl ? (
-                        <img src={coverUrl} alt={item.title} className="w-full h-full object-cover" />
+                  return (
+                    <div
+                      key={item.id}
+                      onClick={() => {
+                        setSelectedProductId(item.id);
+                        setActiveTab('explorer');
+                      }}
+                      className={`p-3.5 rounded-2xl border transition-all cursor-pointer relative group flex gap-3 ${
+                        isSelected
+                          ? 'bg-teal-50/70 border-teal-500 shadow-md ring-2 ring-teal-500/20'
+                          : 'bg-white border-slate-200/80 hover:bg-slate-50 hover:border-slate-300'
+                      }`}
+                    >
+                      {/* Thumbnail Cover */}
+                      <div className="w-16 h-16 rounded-xl bg-slate-100 overflow-hidden shrink-0 border border-slate-100 flex items-center justify-center relative">
+                        {coverUrl ? (
+                          <img
+                            src={coverUrl}
+                            alt={item.title}
+                            loading="lazy"
+                            decoding="async"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <ShoppingBag className="w-6 h-6 text-slate-300" />
+                        )}
+                        {isStale && (
+                          <span
+                            title="Menunggu kurasi lebih dari 48 jam"
+                            className="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-white"
+                          />
+                        )}
+                      </div>
+
+                      {/* Info */}
+                      <div className="flex-1 min-w-0 space-y-1">
+                        <h3 className={`text-xs font-bold leading-snug truncate ${
+                          isSelected ? 'text-teal-900' : 'text-slate-800'
+                        }`}>
+                          {item.title}
+                        </h3>
+                        <div className="flex items-center gap-1 text-[11px] text-slate-500 truncate">
+                          <User className="w-3 h-3 text-slate-400 shrink-0" />
+                          <span className="truncate">{item.author_name || item.author_email || 'Seller Mitra'}</span>
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] pt-0.5">
+                          <span className="font-bold text-slate-700">
+                            {formatPrice(item.price)}
+                          </span>
+                          <span className={`text-[10px] ${isStale ? 'text-rose-600 font-semibold' : 'text-slate-400'}`}>
+                            {item.submitted_for_review_at ? formatDateTime(item.submitted_for_review_at, false) : '-'}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {/* Muat Lebih Banyak (Pagination) */}
+                {hasMore ? (
+                  <div className="pt-2 text-center">
+                    <button
+                      type="button"
+                      onClick={() => fetchQueue(null, false)}
+                      disabled={isLoadingMore}
+                      className="w-full py-2 px-3 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                    >
+                      {isLoadingMore ? (
+                        <>
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin text-teal-600" />
+                          <span>Memuat batch berikutnya...</span>
+                        </>
                       ) : (
-                        <ShoppingBag className="w-6 h-6 text-slate-300" />
+                        <span>Muat Lebih Banyak ({totalCount - queue.length} tersisa)</span>
                       )}
-                    </div>
-
-                    {/* Info */}
-                    <div className="flex-1 min-w-0 space-y-1">
-                      <h3 className={`text-xs font-bold leading-snug truncate ${
-                        isSelected ? 'text-teal-900' : 'text-slate-800'
-                      }`}>
-                        {item.title}
-                      </h3>
-                      <div className="flex items-center gap-1 text-[11px] text-slate-500 truncate">
-                        <User className="w-3 h-3 text-slate-400 shrink-0" />
-                        <span className="truncate">{item.author_name || item.author_email || 'Seller Mitra'}</span>
-                      </div>
-                      <div className="flex items-center justify-between text-[11px] pt-0.5">
-                        <span className="font-bold text-slate-700">
-                          {formatPrice(item.price)}
-                        </span>
-                        <span className="text-[10px] text-slate-400">
-                          {item.submitted_for_review_at ? formatDateTime(item.submitted_for_review_at, false) : '-'}
-                        </span>
-                      </div>
-                    </div>
+                    </button>
                   </div>
-                );
-              })
+                ) : queue.length > 0 ? (
+                  <div className="py-2 text-center text-[11px] text-slate-400">
+                    Semua {queue.length} antrean telah ditampilkan
+                  </div>
+                ) : null}
+              </>
             )}
           </div>
         </div>
+      )}
 
-        {/* KOLOM KANAN: WORKSPACE KURASI & INSPEKSI BERKAS (8 Kolom) */}
-        <div className="lg:col-span-8 space-y-5">
-          {!selectedProduct ? (
-            <div className="bg-white rounded-3xl border border-slate-200 p-16 text-center text-slate-400 space-y-3">
-              <FileCheck className="w-16 h-16 text-slate-200 mx-auto stroke-1" />
-              <h3 className="text-base font-bold text-slate-700">Pilih Produk Untuk Dikurasi</h3>
-              <p className="text-xs text-slate-400 max-w-md mx-auto">
-                Klik salah satu produk dari antrean sebelah kiri untuk memeriksa struktur berkas, isi materi, dan foto sampel seller.
-              </p>
-            </div>
-          ) : (
-            <>
-              {/* Product Info Bar & Main Action Buttons */}
+      {/* WORKSPACE KURASI & INSPEKSI BERKAS (Layar Penuh pada Focused Mode, atau 8 Kolom pada Split Mode) */}
+      <div className={displayMode === 'split' ? "lg:col-span-8 space-y-5" : "w-full space-y-5"}>
+        {!selectedProduct ? (
+          <div className="bg-white rounded-3xl border border-slate-200 p-16 text-center text-slate-400 space-y-4">
+            <FileCheck className="w-16 h-16 text-slate-200 mx-auto stroke-1" />
+            <h3 className="text-base font-bold text-slate-700">Pilih Produk Untuk Dikurasi</h3>
+            <p className="text-xs text-slate-400 max-w-md mx-auto">
+              {displayMode === 'focused'
+                ? 'Belum ada produk yang dipilih dari antrean kurasi.'
+                : 'Klik salah satu produk dari antrean sebelah kiri untuk memeriksa struktur berkas, isi materi, dan foto sampel seller.'}
+            </p>
+            {displayMode === 'focused' && (
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={() => setCurationView('queue')}
+                  className="inline-flex items-center gap-2 px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-bold transition-all cursor-pointer shadow-2xs"
+                >
+                  <ArrowLeft className="w-4 h-4 text-slate-600" />
+                  <span>Kembali ke Daftar Antrean</span>
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            {/* Full-Page Navigation Top Bar (Hanya tampil di Mode 2 Halaman Penuh) */}
+            {displayMode === 'focused' && (
+              <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-3 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setCurationView('queue')}
+                    className="inline-flex items-center gap-2 px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-bold transition-all cursor-pointer shadow-2xs"
+                  >
+                    <ArrowLeft className="w-4 h-4 text-slate-600" />
+                    <span>Kembali ke Daftar Antrean</span>
+                  </button>
+
+                  {queue.length > 0 && selectedProductId && (
+                    <div className="inline-flex items-center gap-1.5 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-xl text-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const idx = queue.findIndex(p => p.id === selectedProductId);
+                          if (idx > 0) {
+                            setSelectedProductId(queue[idx - 1].id);
+                            setActiveTab('explorer');
+                          }
+                        }}
+                        disabled={queue.findIndex(p => p.id === selectedProductId) <= 0}
+                        className="p-1 rounded-lg hover:bg-white text-slate-700 disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer transition-all"
+                        title="Produk Sebelumnya di Antrean"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                      <span className="font-mono text-xs font-bold text-slate-700 px-1">
+                        Produk {queue.findIndex(p => p.id === selectedProductId) + 1} dari {queue.length}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const idx = queue.findIndex(p => p.id === selectedProductId);
+                          if (idx >= 0 && idx < queue.length - 1) {
+                            setSelectedProductId(queue[idx + 1].id);
+                            setActiveTab('explorer');
+                          }
+                        }}
+                        disabled={queue.findIndex(p => p.id === selectedProductId) >= queue.length - 1}
+                        className="p-1 rounded-lg hover:bg-white text-slate-700 disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer transition-all"
+                        title="Produk Berikutnya di Antrean"
+                      >
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Quick Action Buttons */}
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  <button
+                    onClick={() => setModalMode('approve')}
+                    disabled={isSubmittingAction}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all shadow-md bg-teal-600 hover:bg-teal-700 text-white shadow-teal-600/20 cursor-pointer disabled:opacity-50"
+                    title="Setujui produk dan terbitkan langsung ke etalase marketplace"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>Setujui & Terbitkan</span>
+                  </button>
+
+                  <button
+                    onClick={() => {
+                      setModalMode('revision');
+                      setReviewNotes('');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-orange-50 hover:bg-orange-100 text-orange-700 border border-orange-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    <span>Minta Revisi</span>
+                  </button>
+
+                  <button
+                    onClick={() => {
+                      setModalMode('reject');
+                      setReviewNotes('');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                  >
+                    <XCircle className="w-3.5 h-3.5" />
+                    <span>Tolak</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Product Info Bar & Main Action Buttons */}
               <div className="bg-white rounded-3xl border border-slate-200/90 shadow-sm p-5 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div>
-                    <div className="flex items-center gap-2 mb-1">
+                    <div className="flex items-center gap-2 mb-1 flex-wrap">
                       <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-amber-50 text-amber-700 border border-amber-200">
                         Menunggu Kurasi
                       </span>
                       {selectedProduct.category_id && (
                         <span className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-slate-100 text-slate-600">
-                          Kategori ID: {selectedProduct.category_id}
+                          Kategori: {categories.find(c => c.id === selectedProduct.category_id)?.name || selectedProduct.category_id}
                         </span>
+                      )}
+                      {/* Quick Navigation across Queue */}
+                      {queue.length > 0 && selectedProductId && (
+                        <div className="inline-flex items-center gap-1 bg-slate-100 px-2 py-0.5 rounded-lg text-xs ml-auto sm:ml-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const idx = queue.findIndex(p => p.id === selectedProductId);
+                              if (idx > 0) {
+                                setSelectedProductId(queue[idx - 1].id);
+                                setActiveTab('explorer');
+                              }
+                            }}
+                            disabled={queue.findIndex(p => p.id === selectedProductId) <= 0}
+                            className="p-0.5 rounded hover:bg-white text-slate-700 disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer transition-all"
+                            title="Produk Sebelumnya"
+                          >
+                            <ChevronLeft className="w-3.5 h-3.5" />
+                          </button>
+                          <span className="font-mono text-[10px] font-semibold text-slate-600">
+                            {queue.findIndex(p => p.id === selectedProductId) + 1} / {queue.length}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const idx = queue.findIndex(p => p.id === selectedProductId);
+                              if (idx >= 0 && idx < queue.length - 1) {
+                                setSelectedProductId(queue[idx + 1].id);
+                                setActiveTab('explorer');
+                              }
+                            }}
+                            disabled={queue.findIndex(p => p.id === selectedProductId) >= queue.length - 1}
+                            className="p-0.5 rounded hover:bg-white text-slate-700 disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer transition-all"
+                            title="Produk Berikutnya"
+                          >
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       )}
                     </div>
                     <h2 className="text-xl font-bold text-slate-800 tracking-tight leading-snug">
@@ -568,30 +1277,18 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
                   {/* Top Action Trigger Buttons */}
                   <div className="flex items-center gap-2 shrink-0 flex-wrap">
                     {(() => {
-                      const hasMalwareThreat = Boolean(inspectionData?.malwareReport && !inspectionData.malwareReport.isClean);
-                      const isMissingRequiredAssets = Boolean(!selectedProduct.cover_image_key || !selectedProduct.file_r2_key || (inspectionData && !inspectionData.mainFile?.exists));
-                      const isApproveDisabled = isLoadingInspection || !inspectionData || hasMalwareThreat || isMissingRequiredAssets;
-
-                      const approveTitle = isLoadingInspection
-                        ? 'Sedang memeriksa kelayakan berkas...'
-                        : hasMalwareThreat
-                        ? 'Dilarang menyetujui produk yang mengandung ancaman keamanan'
-                        : isMissingRequiredAssets
-                        ? 'Produk belum memiliki berkas digital atau foto cover utama'
-                        : 'Setujui produk dan terbitkan ke etalase utama';
+                      // SOP hanyalah peringatan/panduan — keputusan terbit dan tidaknya tetap mutlak di tangan admin
+                      const isApproveDisabled = isSubmittingAction;
+                      const approveTitle = 'Setujui produk dan terbitkan ke etalase utama';
 
                       return (
                         <button
                           onClick={() => {
                             if (isApproveDisabled) return;
-                            setModalMode('approve');
+                            openApproveModal();
                           }}
                           disabled={isApproveDisabled}
-                          className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all shadow-md ${
-                            isApproveDisabled
-                              ? 'bg-slate-300 text-slate-500 cursor-not-allowed shadow-none'
-                              : 'bg-teal-600 hover:bg-teal-700 text-white shadow-teal-600/20 cursor-pointer'
-                          }`}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all shadow-md bg-teal-600 hover:bg-teal-700 text-white shadow-teal-600/20 cursor-pointer disabled:opacity-50"
                           title={approveTitle}
                         >
                           <CheckCircle2 className="w-4 h-4" />
@@ -602,8 +1299,7 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
 
                     <button
                       onClick={() => {
-                        setModalMode('revision');
-                        setReviewNotes('');
+                        openRevisionModalWithNote('');
                       }}
                       className="inline-flex items-center gap-1.5 px-3 py-2 bg-orange-50 hover:bg-orange-100 text-orange-700 border border-orange-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
                     >
@@ -613,8 +1309,7 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
 
                     <button
                       onClick={() => {
-                        setModalMode('reject');
-                        setReviewNotes('');
+                        openRejectModalWithNote('');
                       }}
                       className="inline-flex items-center gap-1.5 px-3 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
                     >
@@ -817,10 +1512,17 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
                   productId={selectedProduct.id}
                   productTitle={selectedProduct.title}
                   mainFileMeta={inspectionData?.mainFile || { exists: false }}
-                  zipEntries={(inspectionData?.archiveInfo?.entries || []).map((e: any) => ({
-                    ...e,
-                    sourceType: 'zip_entry'
-                  }))}
+                  zipEntries={(inspectionData?.archiveInfo?.entries || []).map((e: any) => {
+                    const rawSize = typeof e.size === 'number' ? e.size : (typeof e.uncompressedSize === 'number' ? e.uncompressedSize : 0);
+                    const rawCompressed = typeof e.compressedSize === 'number' ? e.compressedSize : undefined;
+                    return {
+                      ...e,
+                      size: rawSize,
+                      uncompressedSize: rawSize,
+                      compressedSize: rawCompressed,
+                      sourceType: 'zip_entry' as const
+                    };
+                  })}
                   malwareReport={inspectionData?.malwareReport}
                   galleryImages={inspectionData?.galleryImages || []}
                   samplePhotos={inspectionData?.samplePhotos || []}
@@ -1365,6 +2067,7 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
           )}
         </div>
       </div>
+    )}
 
       {/* 3. MODAL KURASI (SETUJUI / REVISI / TOLAK) */}
       {modalMode && selectedProduct && (
@@ -1400,26 +2103,96 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
 
             <form onSubmit={handleConfirmAction} className="space-y-4">
               {modalMode === 'approve' ? (
-                <div className="p-4 bg-teal-50/70 border border-teal-200 rounded-2xl text-xs text-teal-800 space-y-1.5 leading-relaxed">
-                  <p className="font-semibold text-teal-900">
-                    Apakah Anda yakin telah menginspeksi isi berkas dan kelayakan produk ini?
-                  </p>
-                  <p>
-                    Setelah disetujui, produk akan berstatus <strong>published</strong> dan dapat langsung dicari, dibeli, serta diunduh oleh ribuan guru pembeli di marketplace.
-                  </p>
+                <div className="space-y-3">
+                  <div className="p-4 bg-teal-50/70 border border-teal-200 rounded-2xl text-xs text-teal-800 space-y-1.5 leading-relaxed">
+                    <p className="font-semibold text-teal-900">
+                      Apakah Anda yakin telah menginspeksi isi berkas dan kelayakan produk ini?
+                    </p>
+                    <p>
+                      Setelah disetujui, produk akan berstatus <strong>published</strong> dan dapat langsung dicari, dibeli, serta diunduh oleh ribuan guru pembeli di marketplace.
+                    </p>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                        <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Pesan Notifikasi WhatsApp ke Seller (Bisa Disesuaikan)</span>
+                      </label>
+                      <span className="text-[10px] text-teal-600 font-semibold bg-teal-50 px-2 py-0.5 rounded-md">
+                        Customizable
+                      </span>
+                    </div>
+                    <textarea
+                      rows={6}
+                      value={customWaMessage}
+                      onChange={(e) => setCustomWaMessage(e.target.value)}
+                      placeholder="Sesuaikan pesan notifikasi WhatsApp untuk seller..."
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono focus:outline-none focus:ring-2 focus:ring-teal-500 focus:bg-white transition-all resize-none leading-relaxed"
+                    />
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      💡 Notifikasi otomatis diproses via Background Worker jika WA Gateway aktif, dan tautan chat langsung akan disiapkan untuk Anda.
+                    </p>
+                  </div>
+                </div>
+              ) : modalMode === 'revision' ? (
+                <div className="space-y-3">
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Catatan Penjelasan untuk Seller <span className="text-rose-500">*</span>
+                      </label>
+                      <span className={`text-[10px] font-bold ${
+                        reviewNotes.trim().length > 1000
+                          ? 'text-rose-600'
+                          : reviewNotes.trim().length < 5
+                          ? 'text-amber-600'
+                          : 'text-teal-600'
+                      }`}>
+                        {reviewNotes.trim().length}/1000 karakter (min. 5)
+                      </span>
+                    </div>
+                    <textarea
+                      rows={3}
+                      required
+                      value={reviewNotes}
+                      onChange={(e) => handleReviewNotesChange(e.target.value)}
+                      placeholder='Tuliskan poin apa saja yang perlu diperbaiki (contoh: "Mohon sertakan lembar kunci jawaban", dll)...'
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-teal-500 focus:bg-white transition-all resize-none"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                        <MessageSquare className="w-3.5 h-3.5 text-orange-600" />
+                        <span>Pesan WhatsApp Permintaan Revisi (Bisa Disesuaikan)</span>
+                      </label>
+                      <span className="text-[10px] text-orange-600 font-semibold bg-orange-50 px-2 py-0.5 rounded-md">
+                        Customizable
+                      </span>
+                    </div>
+                    <textarea
+                      rows={5}
+                      value={customWaMessage}
+                      onChange={(e) => setCustomWaMessage(e.target.value)}
+                      placeholder="Sesuaikan pesan WhatsApp permintaan revisi..."
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono focus:outline-none focus:ring-2 focus:ring-orange-500 focus:bg-white transition-all resize-none leading-relaxed"
+                    />
+                  </div>
                 </div>
               ) : (
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
                     <label className="block text-xs font-semibold text-slate-700">
-                      Catatan Penjelasan untuk Seller <span className="text-rose-500">*</span>
+                      Alasan Penolakan Produk <span className="text-rose-500">*</span>
                     </label>
                     <span className={`text-[10px] font-bold ${
                       reviewNotes.trim().length > 1000
                         ? 'text-rose-600'
                         : reviewNotes.trim().length < 5
                         ? 'text-amber-600'
-                        : 'text-teal-600'
+                        : 'text-rose-600'
                     }`}>
                       {reviewNotes.trim().length}/1000 karakter (min. 5)
                     </span>
@@ -1429,12 +2202,8 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
                     required
                     value={reviewNotes}
                     onChange={(e) => setReviewNotes(e.target.value)}
-                    placeholder={
-                      modalMode === 'revision'
-                        ? 'Tuliskan secara jelas poin apa saja yang perlu diperbaiki (contoh: "Mohon sertakan lembar kunci jawaban pada modul", "Format berkas corrupt pada Bab 2", dll)...'
-                        : 'Jelaskan alasan penolakan produk secara edukatif dan profesional...'
-                    }
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-teal-500 focus:bg-white transition-all resize-none"
+                    placeholder='Jelaskan alasan penolakan produk secara edukatif dan profesional...'
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-rose-500 focus:bg-white transition-all resize-none"
                   />
                   <p className="text-[11px] text-slate-400 mt-1">
                     Catatan ini akan langsung tampil di dashboard mitra seller yang bersangkutan.
@@ -1474,6 +2243,60 @@ export const ProductCuration: React.FC<ProductCurationProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* 4. MODAL FEEDBACK WHATSAPP SUKSES (1-CLICK FALLBACK) */}
+      {waSuccessData && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
+          <div className="bg-white w-full max-w-lg rounded-3xl p-6 shadow-2xl border border-slate-100 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+                <MessageSquare className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="font-bold text-slate-900 text-base">Notifikasi WhatsApp Siap</h3>
+                <p className="text-xs text-slate-500">{waSuccessData.title}</p>
+              </div>
+            </div>
+
+            <div className="p-3.5 bg-emerald-50/80 border border-emerald-200 rounded-2xl text-xs text-emerald-900 space-y-1">
+              <p className="font-semibold">
+                Tujuan: <span className="font-mono font-bold">{waSuccessData.phone}</span>
+              </p>
+              <p className="text-[11px] text-emerald-800">
+                Pesan telah dijadwalkan via background Cloudflare worker. Anda juga dapat membuka chat WhatsApp Web secara langsung dengan 1 klik di bawah ini:
+              </p>
+            </div>
+
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl">
+              <span className="text-[11px] font-semibold text-slate-400 block mb-1">Pratinjau Pesan:</span>
+              <p className="text-xs font-mono text-slate-700 whitespace-pre-wrap leading-relaxed max-h-40 overflow-y-auto">
+                {waSuccessData.message}
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setWaSuccessData(null)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition-all cursor-pointer"
+              >
+                Tutup
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  window.open(waSuccessData.chat_url, '_blank');
+                  setWaSuccessData(null);
+                }}
+                className="inline-flex items-center gap-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-emerald-600/20 cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Buka Chat WhatsApp Web</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
