@@ -47,21 +47,57 @@ body {
   margin: 2px !important;
   padding: 0 !important;
 }
-.sun-editor .se-btn {
+.sun-editor .se-btn:not(.se-btn-list):not(.se-btn-select) {
   width: 28px !important;
   height: 28px !important;
   padding: 4px !important;
 }
 .sun-editor .se-btn-list {
-  height: 28px !important;
-  padding: 0 4px !important;
-  font-size: 11px !important;
+  width: 100% !important;
+  min-width: max-content !important;
+  height: auto !important;
+  min-height: 30px !important;
+  padding: 6px 12px !important;
+  font-size: 12px !important;
+  line-height: 1.4 !important;
+  float: none !important;
+  white-space: nowrap !important;
+  box-sizing: border-box !important;
+}
+/* Dropdown Alignment & menu berikon: pastikan ikon dan teks sejajar rapi tanpa bertabrakan */
+.sun-editor .se-list-layer.se-list-align {
+  min-width: 148px !important;
+}
+.sun-editor .se-list-layer.se-list-align .se-btn-list,
+.sun-editor .se-btn-list:has(> .se-list-icon) {
+  display: flex !important;
+  align-items: center !important;
+  gap: 10px !important;
+  width: 100% !important;
+  min-height: 32px !important;
+  padding: 6px 12px !important;
+  text-align: left !important;
+}
+.sun-editor .se-btn-list > .se-list-icon {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 16px !important;
+  height: 16px !important;
+  margin: 0 !important;
+  flex-shrink: 0 !important;
+}
+.sun-editor .se-btn-list > .se-list-icon svg {
+  width: 15px !important;
+  height: 15px !important;
+  display: block !important;
 }
 .sun-editor .se-svg {
   width: 14px !important;
   height: 14px !important;
 }
 .sun-editor .se-btn-select {
+  width: auto !important;
   height: 28px !important;
   font-size: 11px !important;
 }

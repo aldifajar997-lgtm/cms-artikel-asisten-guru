@@ -72,18 +72,16 @@ export const isSafeRedirectUrl = (url?: string | null): boolean => {
 
     if (parsed.protocol !== 'https:') return false;
 
-    const allowedHostnames = [
+    const allowedHostnames = new Set([
       'asisten-guru.id',
-      'asisten-guru.my.id',
+      'seo.asisten-guru.id',
       'mitra.asisten-guru.id',
-      'mitra.asisten-guru.my.id',
-      'ui-mitra.pages.dev'
-    ];
+      'asisten-guru.my.id',
+      'cms.asisten-guru.my.id',
+      'mitra.asisten-guru.my.id'
+    ]);
 
-    return allowedHostnames.some(domain => 
-      parsed.hostname.toLowerCase() === domain || 
-      parsed.hostname.toLowerCase().endsWith('.' + domain)
-    );
+    return allowedHostnames.has(parsed.hostname.toLowerCase());
   } catch {
     return false;
   }

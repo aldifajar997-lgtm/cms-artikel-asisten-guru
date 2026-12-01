@@ -38,12 +38,14 @@ customWhiteList.source = ['src', 'type']
 
 export const sanitizeRichContent = (html: string): string => {
   if (!html) return '';
-  // Normalisasi URL media & tautan: hilangkan host editor seo.asisten-guru.id dan jadikan URL absolut resmi
+  // Normalisasi URL media & tautan: hilangkan host editor seo.asisten-guru.id, hilangkan skema www, dan jadikan URL absolut resmi
   const normalized = html
+    .replace(/https?:\/\/www\.asisten-guru\.id(?=\/|"|'|\s|$)/gi, 'https://asisten-guru.id')
+    .replace(/https?:\/\/www\.asisten-guru\.my\.id(?=\/|"|'|\s|$)/gi, 'https://asisten-guru.my.id')
     .replace(/https:\/\/seo\.asisten-guru\.id\/api\/media\//gi, 'https://cms.asisten-guru.my.id/api/media/')
     .replace(/https:\/\/seo\.asisten-guru\.id\/media\//gi, 'https://cms.asisten-guru.my.id/api/media/')
     .replace(/https?:\/\/seo\.asisten-guru\.id\/(?:blog|artikel)\//gi, 'https://asisten-guru.id/blog/')
-    .replace(/https?:\/\/(?:www\.)?asisten-guru\.id\/artikel\//gi, 'https://asisten-guru.id/blog/')
+    .replace(/https?:\/\/asisten-guru\.id\/artikel\//gi, 'https://asisten-guru.id/blog/')
     .replace(/href=["']\/(?:blog|artikel)\/([^"']+)["']/gi, 'href="https://asisten-guru.id/blog/$1"');
 
   return xss(normalized, {

@@ -84,6 +84,42 @@ body {
   background-color: #ffffff !important;
 }
 
+/* Dropdown Alignment & menu berikon: pastikan ikon dan teks sejajar rapi tanpa bertabrakan */
+.sun-editor .se-list-layer.se-list-align {
+  min-width: 148px !important;
+}
+.sun-editor .se-list-layer.se-list-align .se-btn-list,
+.sun-editor .se-btn-list:has(> .se-list-icon) {
+  display: flex !important;
+  align-items: center !important;
+  gap: 10px !important;
+  width: 100% !important;
+  min-width: max-content !important;
+  height: auto !important;
+  min-height: 32px !important;
+  padding: 6px 12px !important;
+  font-size: 12px !important;
+  line-height: 1.4 !important;
+  white-space: nowrap !important;
+  float: none !important;
+  text-align: left !important;
+  box-sizing: border-box !important;
+}
+.sun-editor .se-btn-list > .se-list-icon {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 16px !important;
+  height: 16px !important;
+  margin: 0 !important;
+  flex-shrink: 0 !important;
+}
+.sun-editor .se-btn-list > .se-list-icon svg {
+  width: 15px !important;
+  height: 15px !important;
+  display: block !important;
+}
+
 /* --- SunEditor Dialog & Modal Overrides (v2 se-dialog & v3 se-modal) --- */
 .sun-editor-carrier-wrapper {
   z-index: 999999 !important;

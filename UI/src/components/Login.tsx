@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Mail, Lock, Eye, EyeOff, Loader2, AlertCircle, ArrowRight, ShieldCheck, FileText } from 'lucide-react';
 import api, { handleApiError, setAccessToken } from '../utils/api';
+import { isSafeRedirectUrl } from '../utils/safeUrl';
 import { TurnstileWidget } from './TurnstileWidget';
 import { WriterTermsModal } from './WriterTermsModal';
 
@@ -25,7 +26,7 @@ export function Login({ onLoginSuccess, onForgotPassword }: LoginProps) {
     setError(null);
     try {
       const res = await api.get('/auth/sso/hub/init?app_id=seo-60936');
-      if (res.data?.url) {
+      if (res.data?.url && isSafeRedirectUrl(res.data.url)) {
         window.location.href = res.data.url;
       } else {
         throw new Error('Tautan autentikasi tidak valid.');

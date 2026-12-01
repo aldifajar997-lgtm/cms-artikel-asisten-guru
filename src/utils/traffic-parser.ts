@@ -24,13 +24,24 @@ export interface TrafficInput {
   url?: string | null;
 }
 
+const INTERNAL_REFERRER_HOSTS = new Set([
+  'asisten-guru.id',
+  'seo.asisten-guru.id',
+  'mitra.asisten-guru.id',
+  'asisten-guru.my.id',
+  'cms.asisten-guru.my.id',
+  'mitra.asisten-guru.my.id',
+  'localhost',
+  '127.0.0.1'
+]);
+
 /**
  * Ekstrak parameter UTM atau Ref dari URL lengkap jika ada
  */
 export function extractParamsFromUrl(rawUrl?: string | null): { utmSource?: string; ref?: string; source?: string } {
   if (!rawUrl || typeof rawUrl !== 'string') return {};
   try {
-    const parsed = new URL(rawUrl, 'https://asistenguru.id');
+    const parsed = new URL(rawUrl, 'https://asisten-guru.id');
     return {
       utmSource: parsed.searchParams.get('utm_source') || undefined,
       ref: parsed.searchParams.get('ref') || undefined,
@@ -182,9 +193,16 @@ export function parseTrafficSource(
     if (ref.includes('google.co') || ref.includes('google.com') || ref.includes('bing.com') || ref.includes('yahoo.com')) {
       return 'google';
     }
-    // 11. Internal Domain Navigation (Bukan External Traffic)
-    if (ref.includes('asisten-guru.id') || ref.includes('asistenguru.id') || ref.includes('localhost')) {
-      return 'direct';
+    // 11. Internal Domain Navigation (Bukan External Traffic — verifikasi hostname ketat)
+    try {
+      const refUrl = new URL(ref);
+      if (INTERNAL_REFERRER_HOSTS.has(refUrl.hostname.toLowerCase())) {
+        return 'direct';
+      }
+    } catch {
+      if (INTERNAL_REFERRER_HOSTS.has(ref.split('/')[0].split(':')[0])) {
+        return 'direct';
+      }
     }
 
     return 'other';

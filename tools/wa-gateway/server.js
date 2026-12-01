@@ -16,7 +16,31 @@ import makeWASocket, {
 dotenv.config();
 
 const app = express();
-app.use(cors());
+
+const ALLOWED_GATEWAY_ORIGINS = new Set([
+  'https://asisten-guru.id',
+  'https://seo.asisten-guru.id',
+  'https://mitra.asisten-guru.id',
+  'https://asisten-guru.my.id',
+  'https://cms.asisten-guru.my.id',
+  'https://mitra.asisten-guru.my.id'
+]);
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      // Permintaan server-to-server dari backend CMS tidak mengirim header Origin browser
+      if (!origin) return callback(null, true);
+      const normalized = origin.trim().replace(/\/$/, '').toLowerCase();
+      if (ALLOWED_GATEWAY_ORIGINS.has(normalized)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
+    methods: ['GET', 'POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-api-key']
+  })
+);
 app.use(express.json());
 
 const PORT = process.env.PORT || 3001;

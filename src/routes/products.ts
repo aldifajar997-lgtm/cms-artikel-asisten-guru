@@ -15,6 +15,7 @@ import { compileTemplate, getWhatsAppTemplate, sendWhatsAppNotification, buildWh
 import xss from 'xss'
 import { getProductsDb, getEligibleSellerIdsJson, resolveSellerKey, attachSellerInfo, getSellerInfoMap, isSellerPubliclyEligible } from '../utils/products-db'
 import { cleanupOrphanedMediaKeys } from './posts'
+import { getSafeFrontendUrl } from '../utils/url'
 
 const getMediaDb = (env: Bindings): D1Database => env.DB_MEDIA || env.DB
 const getTransactionsDb = (env: Bindings): D1Database => env.DB_TRANSACTIONS || env.DB
@@ -621,8 +622,9 @@ products.post('/internal/:id/download', rateLimit(5000, 60, 'internal_download')
     
     const keyParts = (fileKeyToServe as string).split('/')
     const rawName = keyParts[keyParts.length - 1]
-    const fileName = rawName.length > 37 ? rawName.substring(37) : (rawName || 'digital-product')
-    headers.set('Content-Disposition', `attachment; filename="${fileName}"`)
+    const rawFileName = rawName.length > 37 ? rawName.substring(37) : (rawName || 'digital-product')
+    const safeFileName = rawFileName.replace(/["\r\n\\\x00-\x1f]/g, '_').trim() || 'digital-product'
+    headers.set('Content-Disposition', `attachment; filename="${safeFileName}"`)
     
     return new Response(object.body, { headers })
   } catch (e: any) {
@@ -662,11 +664,11 @@ products.get('/internal/:id/price', rateLimit(500, 60, 'internal_price'), async 
   `).bind(targetId).first<{ id: string; price: number; status: string; title: string; author_id: string | null }>()
 
   const sellerRow = productRow?.author_id
-    ? await c.env.DB.prepare('SELECT id, is_active, seller_status FROM users WHERE id = ?').bind(productRow.author_id).first<{ id: string; is_active: number; seller_status: string | null }>()
+    ? await c.env.DB.prepare('SELECT id, hub_account_id, is_active, seller_status FROM users WHERE id = ?').bind(productRow.author_id).first<{ id: string; hub_account_id: string | null; is_active: number; seller_status: string | null }>()
     : null
 
   const product = (productRow && sellerRow)
-    ? { id: productRow.id, price: productRow.price, status: productRow.status, title: productRow.title, is_active: sellerRow.is_active, seller_status: sellerRow.seller_status, author_id: sellerRow.id }
+    ? { id: productRow.id, price: productRow.price, status: productRow.status, title: productRow.title, is_active: sellerRow.is_active, seller_status: sellerRow.seller_status, author_id: sellerRow.id, seller_hub_account_id: sellerRow.hub_account_id }
     : null
 
   if (!product) {
@@ -678,8 +680,12 @@ products.get('/internal/:id/price', rateLimit(500, 60, 'internal_price'), async 
   if (product.is_active !== 1 || (product.author_id !== 'super_admin' && product.seller_status !== 'approved')) {
     throw new HTTPException(400, { message: 'Penjual produk ini sedang tidak aktif. Transaksi pembelian tidak dapat diproses.' })
   }
-  // Mencegah seller membeli produk karyanya sendiri (Anti-Manipulasi Rating & Transaksi)
-  if (pricePayload?.account_id && product.author_id === pricePayload.account_id) {
+  // Mencegah seller membeli produk karyanya sendiri (Anti-Manipulasi Rating & Transaksi — cocokkan id lokal maupun hub_account_id SSO)
+  if (
+    pricePayload?.account_id &&
+    (product.author_id === pricePayload.account_id ||
+      (product.seller_hub_account_id && product.seller_hub_account_id === pricePayload.account_id))
+  ) {
     throw new HTTPException(400, { message: 'Anda adalah pemilik produk ini. Anda tidak dapat membeli produk karya Anda sendiri.' })
   }
 
@@ -885,11 +891,11 @@ products.post('/internal/:id/sale', rateLimit(500, 60, 'internal_sale'), async (
   const grossAmount = salePayload.gross_amount
 
   // Cari snapshot riwayat harga yang berlaku saat price_lock dibuat
-  // Ini menjamin audit trail: transaksi ini mengacu ke harga BERAPA yang berlaku
+  // Gunakan datetime(...) agar perbandingan akurat untuk format ISO 'T' maupun SQLite space
   const priceLockLockedAt = priceLock.locked_at
   const priceHistory = await dbProducts.prepare(`
     SELECT id FROM product_price_history
-    WHERE product_id = ? AND price = ? AND effective_at <= ?
+    WHERE product_id = ? AND price = ? AND datetime(effective_at) <= datetime(?)
     ORDER BY effective_at DESC LIMIT 1
   `).bind(targetId, grossAmount, priceLockLockedAt).first<{ id: string }>()
 
@@ -999,6 +1005,12 @@ products.post('/internal/:id/sale', rateLimit(500, 60, 'internal_sale'), async (
       )
     ])
   } catch (err: any) {
+    // Jika terjadi race condition 2 sale_trigger paralel dengan hub_transaction_id sama -> idempoten 200 OK
+    const errMsg = String(err?.message || '').toUpperCase()
+    if (errMsg.includes('UNIQUE') && errMsg.includes('HUB_TRANSACTION_ID')) {
+      await c.env.KV.put(idempotencyKey, '1', { expirationTtl: 259200 }).catch(() => {})
+      return c.json({ message: 'Transaksi sudah diproses sebelumnya.' })
+    }
     // Fallback jika kolom fee_override_id atau purchased_file_r2_key belum dieksekusi di skema D1
     try {
       await dbTransactions.batch([
@@ -1117,6 +1129,17 @@ products.post('/internal-reviews', rateLimit(500, 60, 'internal_reviews'), async
   const reviewId = crypto.randomUUID();
   try {
     const dbProducts = getProductsDb(c.env)
+    const prod = await dbProducts.prepare('SELECT slug, author_id FROM products WHERE id = ?').bind(productId).first<{ slug: string; author_id: string | null }>();
+    if (!prod) {
+      throw new HTTPException(404, { message: 'Produk tidak ditemukan.' });
+    }
+    if (prod.author_id) {
+      const sellerUser = await c.env.DB.prepare('SELECT id, hub_account_id FROM users WHERE id = ?').bind(prod.author_id).first<{ id: string; hub_account_id: string | null }>();
+      if (sellerUser && (sellerUser.id === accountId || (sellerUser.hub_account_id && sellerUser.hub_account_id === accountId))) {
+        throw new HTTPException(403, { message: 'Penjual tidak dapat memberikan ulasan pada produk miliknya sendiri.' });
+      }
+    }
+
     // Gunakan batch agar Insert/Update dan Update Aggregate bersifat Atomik
     await dbProducts.batch([
       dbProducts.prepare(`
@@ -1135,7 +1158,6 @@ products.post('/internal-reviews', rateLimit(500, 60, 'internal_reviews'), async
       `).bind(productId, productId, productId)
     ]);
     
-    const prod = await dbProducts.prepare('SELECT slug FROM products WHERE id = ?').bind(productId).first<{ slug: string }>();
     c.executionCtx.waitUntil(invalidateProductCaches(c.env.KV, prod?.slug));
     return c.json({ success: true, id: reviewId });
   } catch (err: any) {
@@ -2547,7 +2569,7 @@ products.put('/admin/:id/approve', rateLimit(30, 60, 'curate_approve'), async (c
   if (prod.author_phone) {
     const template = await getWhatsAppTemplate(c.env.DB, 'wa_template_product_approved', c.env.KV)
     const priceFormatted = prod.price === 0 ? 'Gratis' : new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(prod.price)
-    const frontendUrl = c.env.FRONTEND_URL || 'https://asisten-guru.id'
+    const frontendUrl = getSafeFrontendUrl(c.env.HUB_URL || c.env.FRONTEND_URL)
     const portalUrl = c.env.MITRA_PORTAL_URL || 'https://mitra.asisten-guru.id'
     const variables = {
       nama_mitra: prod.author_name || 'Bapak/Ibu Pendidik',

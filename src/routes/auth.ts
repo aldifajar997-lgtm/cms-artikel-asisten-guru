@@ -682,18 +682,19 @@ auth.get('/sso/hub/init', rateLimit(10, 60, 'sso_hub_init'), async (c) => {
   const isDevEnv = (c.env as any).ENVIRONMENT === 'development' || (c.env as any).ENVIRONMENT === 'local'
 
   const ALLOWED_SSO_HOSTS = [
+    'asisten-guru.id',
     'seo.asisten-guru.id',
     'asisten-guru.my.id',
+    'cms.asisten-guru.my.id',
     'mitra.asisten-guru.id',
-    'mitra.asisten-guru.my.id',
-    'ui-mitra.pages.dev'
+    'mitra.asisten-guru.my.id'
   ]
 
   if (isDevEnv) {
     ALLOWED_SSO_HOSTS.push('localhost', '127.0.0.1')
   }
 
-  const rawHostHeader = c.req.header('X-Forwarded-Host') || c.req.header('Host') || ''
+  const rawHostHeader = (c.req.header('X-Forwarded-Host') || c.req.header('Host') || '').split(',')[0].trim()
   const hostnameOnly = rawHostHeader.split(':')[0].toLowerCase()
 
   let safeHost = 'seo.asisten-guru.id'
@@ -703,11 +704,11 @@ auth.get('/sso/hub/init', rateLimit(10, 60, 'sso_hub_init'), async (c) => {
     if (isDevEnv && (hostnameOnly === 'localhost' || hostnameOnly === '127.0.0.1')) {
       safeHost = rawHostHeader // sertakan port pada local dev (misal localhost:5173)
       safeProto = (c.req.header('X-Forwarded-Proto') || 'http').toLowerCase()
-    } else if (hostnameOnly === 'asisten-guru.my.id' || hostnameOnly === 'seo.asisten-guru.id') {
+    } else if (hostnameOnly === 'asisten-guru.my.id' || hostnameOnly === 'cms.asisten-guru.my.id' || hostnameOnly === 'seo.asisten-guru.id') {
       // JANGAN PERNAH ekspose asisten-guru.my.id, selalu lemparkan ke domain resmi seo.asisten-guru.id
       safeHost = 'seo.asisten-guru.id'
       safeProto = 'https'
-    } else if (hostnameOnly === 'mitra.asisten-guru.my.id' || hostnameOnly === 'mitra.asisten-guru.id' || rawHostHeader.includes('mitra')) {
+    } else if (hostnameOnly === 'mitra.asisten-guru.my.id' || hostnameOnly === 'mitra.asisten-guru.id') {
       // JANGAN PERNAH ekspose mitra.asisten-guru.my.id, selalu lemparkan ke domain resmi mitra.asisten-guru.id
       safeHost = 'mitra.asisten-guru.id'
       safeProto = 'https'
@@ -715,8 +716,6 @@ auth.get('/sso/hub/init', rateLimit(10, 60, 'sso_hub_init'), async (c) => {
       safeHost = hostnameOnly
       safeProto = 'https'
     }
-  } else if (rawHostHeader.includes('mitra')) {
-    safeHost = 'mitra.asisten-guru.id'
   }
 
   // Tentukan appId:

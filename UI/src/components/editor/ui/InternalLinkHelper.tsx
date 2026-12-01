@@ -49,7 +49,7 @@ interface InternalLinkHelperProps {
 export function extractInternalLinks(htmlContent: string): DetectedInternalLink[] {
   if (!htmlContent) return [];
   const links: DetectedInternalLink[] = [];
-  const regex = /<a\s+[^>]*?href=["']((?:\/|https?:\/\/(?:www\.)?(?:asisten-guru\.id|seo\.asisten-guru\.id))[^"']*)["'][^>]*>(.*?)<\/a>/gi;
+  const regex = /<a\s+[^>]*?href=["']((?:\/(?!\/)|https?:\/\/(?:asisten-guru\.id|seo\.asisten-guru\.id|mitra\.asisten-guru\.id)(?:\/|$))[^"']*)["'][^>]*>(.*?)<\/a>/gi;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(htmlContent)) !== null) {
     const href = match[1];

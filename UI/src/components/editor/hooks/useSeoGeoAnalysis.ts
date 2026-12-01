@@ -46,7 +46,7 @@ export const useSeoGeoAnalysis = ({
   }, [title, content, focusKeyword, metaTitle, metaDescription, profile.targetMinWords, featuredImage, featuredImageAlt, secondaryKeywords]);
 
   const geoAnalysis = useMemo(() => {
-    const internalLinksRegex = /<a\s+(?:[^>]*?\s+)?href=(["'])(?:\/|https?:\/\/(?:www\.)?(?:asisten-guru\.id|seo\.asisten-guru\.id))[^"']*\1/gi;
+    const internalLinksRegex = /<a\s+(?:[^>]*?\s+)?href=(["'])(?:\/(?!\/)|https?:\/\/(?:asisten-guru\.id|seo\.asisten-guru\.id|mitra\.asisten-guru\.id)(?:\/|(?=\1)))[^"']*\1/gi;
     const internalLinksMatch = content ? content.match(internalLinksRegex) : null;
     const internalLinksCount = internalLinksMatch ? internalLinksMatch.length : 0;
 

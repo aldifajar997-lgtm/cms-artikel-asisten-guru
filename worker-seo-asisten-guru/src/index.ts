@@ -19,8 +19,12 @@ export default {
     // 0. PROTEKSI ANTI-INDEXING & 301 REDIRECT DOMAIN LAMA *.my.id
     // Menjamin Google & Bing tidak pernah mengindeks asisten-guru.my.id
     // -------------------------------------------------------------
-    const incomingHost = (request.headers.get('Host') || url.hostname).toLowerCase();
-    if (incomingHost.includes('asisten-guru.my.id')) {
+    const incomingHost = (request.headers.get('Host') || url.hostname).split(':')[0].toLowerCase();
+    if (
+      incomingHost === 'asisten-guru.my.id' ||
+      incomingHost.endsWith('.asisten-guru.my.id') ||
+      incomingHost.startsWith('www.')
+    ) {
       if (url.pathname.toLowerCase() === '/robots.txt') {
         return new Response("User-agent: *\nDisallow: /\n", {
           status: 200,

@@ -27,13 +27,30 @@ import { runDailyGarbageCollector } from './utils/garbage-collector'
 
 const app = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
-// Middleware Anti-Indexing: Blokir perayapan search engine pada host *.my.id
+const STRICT_ALLOWED_PRODUCTION_ORIGINS = new Set([
+  'https://asisten-guru.id',
+  'https://seo.asisten-guru.id',
+  'https://mitra.asisten-guru.id',
+  'https://asisten-guru.my.id',
+  'https://cms.asisten-guru.my.id',
+  'https://mitra.asisten-guru.my.id'
+])
+
+function isAllowedEcosystemOrigin(rawOrigin: string): boolean {
+  const normalized = rawOrigin.trim().replace(/\/$/, '').toLowerCase()
+  if (!normalized || normalized === '*' || normalized.includes('*')) return false
+  if (STRICT_ALLOWED_PRODUCTION_ORIGINS.has(normalized)) return true
+  if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized)) return true
+  return false
+}
+
+// Middleware Anti-Indexing: Blokir perayapan search engine pada host *.asisten-guru.my.id
 // PENTING: Aset media publik (/api/media/*) TIDAK boleh di-noindex agar gambar artikel & produk dapat di-crawl Googlebot/GSC
 app.use('*', async (c, next) => {
-  const host = (c.req.header('host') || '').toLowerCase()
+  const host = (c.req.header('host') || '').split(':')[0].toLowerCase()
   const path = c.req.path.toLowerCase()
   const isMedia = path.startsWith('/api/media/')
-  if (host.includes('.my.id') && !isMedia) {
+  if ((host === 'asisten-guru.my.id' || host.endsWith('.asisten-guru.my.id')) && !isMedia) {
     c.header('X-Robots-Tag', 'noindex, nofollow, noarchive')
   }
   await next()
@@ -58,7 +75,16 @@ app.use('*', async (c, next) => {
         defaultSrc: ["'self'"],
         styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
         fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
-        imgSrc: ["'self'", 'data:', 'https:'],
+        imgSrc: [
+          "'self'",
+          'data:',
+          'https://asisten-guru.id',
+          'https://seo.asisten-guru.id',
+          'https://mitra.asisten-guru.id',
+          'https://asisten-guru.my.id',
+          'https://cms.asisten-guru.my.id',
+          'https://mitra.asisten-guru.my.id'
+        ],
         scriptSrc: ["'self'", "'unsafe-inline'"],
         frameAncestors: ["'self'"]
       }
@@ -87,12 +113,35 @@ app.use('*', async (c, next) => {
   return defaultMiddleware(c, next)
 })
 
-// Middleware Global — CORS: Izinkan publik untuk media (/api/media/*) & protokol standar MCP/OAuth 2.1 PKCE, ketat untuk API lainnya
+// Middleware Global — CORS Ketat Tanpa Wildcard (*):
+// Hanya mengizinkan domain resmi ekosistem asisten-guru.id & asisten-guru.my.id (tanpa www dan tanpa wildcard *)
 app.use('*', async (c, next) => {
   const path = c.req.path.toLowerCase()
-  if (path.startsWith('/api/media/')) {
+  const method = c.req.method.toUpperCase()
+
+  const configuredOrigins = (
+    c.env.ALLOWED_ORIGINS ||
+    'https://asisten-guru.id,https://asisten-guru.my.id,https://cms.asisten-guru.my.id,https://mitra.asisten-guru.id,https://mitra.asisten-guru.my.id,https://seo.asisten-guru.id'
+  )
+    .split(',')
+    .map((s: string) => s.trim().replace(/\/$/, '').toLowerCase())
+    .filter((s: string) => isAllowedEcosystemOrigin(s))
+
+  const allowedOrigins =
+    configuredOrigins.length > 0
+      ? configuredOrigins
+      : Array.from(STRICT_ALLOWED_PRODUCTION_ORIGINS)
+
+  if (path.startsWith('/api/media/') && (method === 'GET' || method === 'HEAD' || method === 'OPTIONS')) {
     const mediaCors = cors({
-      origin: '*',
+      origin: (origin) => {
+        if (!origin) return 'https://asisten-guru.id'
+        const normalized = origin.trim().replace(/\/$/, '').toLowerCase()
+        if (allowedOrigins.includes(normalized) || STRICT_ALLOWED_PRODUCTION_ORIGINS.has(normalized)) {
+          return origin
+        }
+        return null
+      },
       allowMethods: ['GET', 'HEAD', 'OPTIONS']
     })
     return mediaCors(c, next)
@@ -110,8 +159,10 @@ app.use('*', async (c, next) => {
       'https://asisten-guru.id',
       'https://seo.asisten-guru.id',
       'https://mitra.asisten-guru.id',
+      'https://asisten-guru.my.id',
+      'https://cms.asisten-guru.my.id',
+      'https://mitra.asisten-guru.my.id',
       'https://claude.ai',
-      'https://www.claude.ai',
       'https://chatgpt.com',
       'https://chat.openai.com',
       'https://platform.openai.com',
@@ -125,8 +176,7 @@ app.use('*', async (c, next) => {
         const normalized = origin.trim().replace(/\/$/, '').toLowerCase()
         if (
           allowedMcpWebOrigins.has(normalized) ||
-          /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized) ||
-          /^(claude|chatgpt|openai):\/\//.test(normalized)
+          /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized)
         ) {
           return origin
         }
@@ -148,16 +198,14 @@ app.use('*', async (c, next) => {
     return mcpCors(c, next)
   }
 
-  const allowedOrigins = (c.env.ALLOWED_ORIGINS || 'https://asisten-guru.id,https://asisten-guru.my.id')
-    .split(',').map((s: string) => s.trim().replace(/\/$/, '')).filter(Boolean)
-
   const corsHandler = cors({
     origin: (origin) => {
       // Jika request tanpa header Origin (misal cURL, server-to-server, cron internal), izinkan fallback domain utama
-      if (!origin) return allowedOrigins[0];
-      // Hanya izinkan exact match dari ALLOWED_ORIGINS (mencegah evilasisten-guru.id dan localhost.evil.com)
-      if (allowedOrigins.includes(origin)) return origin;
-      return null;
+      if (!origin) return allowedOrigins[0]
+      const normalized = origin.trim().replace(/\/$/, '').toLowerCase()
+      // Hanya izinkan exact match dari allowedOrigins (tanpa wildcard *, tanpa www, tanpa domain pihak ketiga)
+      if (allowedOrigins.includes(normalized)) return origin
+      return null
     },
     credentials: true,
     allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
@@ -224,9 +272,9 @@ app.route('/api/legal', legalRoutes)
 app.route('/api/mcp-keys', mcpKeysRoutes)
 app.route('/api/mcp-oauth', mcpOAuthRoutes)
 
-// Discovery Metadata OAuth 2.1 + PKCE untuk MCP Client (Selalu menggunakan domain resmi *.asisten-guru.id)
+// Discovery Metadata OAuth 2.1 + PKCE untuk MCP Client (Selalu menggunakan domain resmi asisten-guru.id)
 app.use('/.well-known/*', rateLimit(60, 60, 'mcp_well_known'))
-app.get('/.well-known/oauth-protected-resource/*', (c) => {
+app.get('/.well-known/oauth-protected-resource/mcp', (c) => {
   const { publicOrigin, portalDomain } = resolveMaskedPublicOrigin(c)
   const baseScopes =
     portalDomain === 'seller'
@@ -549,11 +597,31 @@ function generateOpenApiSchema(c: Context<{ Bindings: Bindings; Variables: Varia
     paths['/mcp/article/drafts'] = {
       get: {
         operationId: 'getMyArticleDrafts',
-        summary: 'Daftar Draf Artikel Saya',
-        description: 'Melihat riwayat draf artikel yang pernah dibuat oleh akun penulis ini dan status kurasinya.',
+        summary: 'Daftar Artikel & Draf Pembaruan Saya',
+        description: 'Melihat riwayat artikel (draf pra-terbit maupun artikel terbit beserta status draf pembaruan pasca-terbit dan catatan kurasi/revisi Editor) milik akun penulis ini.',
+        parameters: [
+          {
+            name: 'limit',
+            in: 'query',
+            required: false,
+            schema: { type: 'integer', default: 15, minimum: 1, maximum: 50 },
+            description: 'Jumlah maksimal artikel yang ditampilkan (1-50)'
+          },
+          {
+            name: 'status_filter',
+            in: 'query',
+            required: false,
+            schema: {
+              type: 'string',
+              enum: ['all', 'draft', 'revision', 'pending_review', 'published', 'has_revision'],
+              default: 'all'
+            },
+            description: 'Filter status artikel ("all", "draft", "revision", "pending_review", "published", atau "has_revision")'
+          }
+        ],
         responses: {
           '200': {
-            description: 'Daftar draf artikel penulis',
+            description: 'Daftar artikel dan status draf pembaruan penulis',
             content: { 'application/json': { schema: { type: 'object', additionalProperties: true } } }
           }
         }
@@ -562,15 +630,15 @@ function generateOpenApiSchema(c: Context<{ Bindings: Bindings; Variables: Varia
     paths['/mcp/article/detail'] = {
       get: {
         operationId: 'getDraftArticleDetail',
-        summary: 'Detail dan Isi Lengkap Draf Artikel',
-        description: 'Membaca naskah lengkap (HTML), judul, metadata SEO/GEO, kategori, dan tag dari sebuah draf artikel milik sendiri.',
+        summary: 'Detail dan Isi Lengkap Artikel / Draf Pembaruan',
+        description: 'Membaca naskah lengkap (HTML), judul, metadata SEO/GEO, kategori, tag, catatan kurasi/revisi Editor, serta draf pembaruan pasca-terbit (post_revisions) dari sebuah artikel milik sendiri.',
         parameters: [
           {
             name: 'post_id',
             in: 'query',
             required: false,
             schema: { type: 'string' },
-            description: 'ID atau slug draf artikel yang ingin dibaca'
+            description: 'ID atau slug artikel yang ingin dibaca'
           },
           {
             name: 'id',
@@ -584,12 +652,12 @@ function generateOpenApiSchema(c: Context<{ Bindings: Bindings; Variables: Varia
             in: 'query',
             required: false,
             schema: { type: 'string' },
-            description: 'Slug draf artikel yang ingin dibaca'
+            description: 'Slug artikel yang ingin dibaca'
           }
         ],
         responses: {
           '200': {
-            description: 'Data detail dan naskah lengkap draf artikel',
+            description: 'Data detail dan naskah lengkap artikel / draf pembaruan',
             content: { 'application/json': { schema: { type: 'object', additionalProperties: true } } }
           }
         }
@@ -639,8 +707,8 @@ function generateOpenApiSchema(c: Context<{ Bindings: Bindings; Variables: Varia
     paths['/mcp/article/update'] = {
       post: {
         operationId: 'updateDraftArticle',
-        summary: 'Perbarui Draf Artikel',
-        description: 'Memperbarui sebagian atau seluruh naskah dan metadata draf artikel milik akun aktif (mendukung edit penuh maupun edit parsial find_text/replace_text/append_content).',
+        summary: 'Perbarui Draf Artikel & Draf Pembaruan Pasca-Terbit',
+        description: 'Memperbarui sebagian atau seluruh naskah dan metadata artikel milik akun aktif (mendukung edit penuh maupun edit parsial find_text/replace_text/append_content). Untuk artikel yang sudah terbit (published), suntingan otomatis disimpan sebagai Draf Pembaruan Pasca-Terbit (Staged Revision) secara zero-downtime tanpa menurunkan artikel live.',
         requestBody: {
           required: true,
           content: {
@@ -648,11 +716,11 @@ function generateOpenApiSchema(c: Context<{ Bindings: Bindings; Variables: Varia
               schema: {
                 type: 'object',
                 properties: {
-                  post_id: { type: 'string', description: 'ID atau slug draf artikel yang akan diperbarui' },
+                  post_id: { type: 'string', description: 'ID atau slug artikel yang akan diperbarui' },
                   id: { type: 'string', description: 'Alias untuk post_id' },
-                  target_slug: { type: 'string', description: 'Slug draf artikel yang akan diperbarui' },
+                  target_slug: { type: 'string', description: 'Slug artikel yang akan diperbarui' },
                   title: { type: 'string', description: 'Judul artikel baru (minimal 5 karakter, opsional)' },
-                  slug: { type: 'string', description: 'Slug URL baru untuk draf artikel (opsional)' },
+                  slug: { type: 'string', description: 'Slug URL baru untuk artikel (opsional)' },
                   content: { type: 'string', description: 'Isi naskah artikel baru jika ingin mengganti keseluruhan naskah (HTML, opsional)' },
                   find_text: { type: 'string', description: 'Potongan teks atau HTML spesifik pada naskah lama yang ingin diganti (gunakan bersama replace_text untuk edit parsial)' },
                   replace_text: { type: 'string', description: 'Potongan teks atau HTML pengganti untuk find_text' },
@@ -670,6 +738,10 @@ function generateOpenApiSchema(c: Context<{ Bindings: Bindings; Variables: Varia
                     items: { type: 'string' },
                     description: 'Daftar kata kunci turunan / LSI (maksimal 5 kata kunci)'
                   },
+                  writer_summary: {
+                    type: 'string',
+                    description: 'Ringkasan perubahan yang dilakukan pada draf pembaruan artikel terbit (maksimal 1000 karakter, opsional)'
+                  },
                   token: { type: 'string', description: 'Token autentikasi MCP penulis (ag_writer_...)' }
                 }
               }
@@ -678,7 +750,7 @@ function generateOpenApiSchema(c: Context<{ Bindings: Bindings; Variables: Varia
         },
         responses: {
           '200': {
-            description: 'Draf artikel berhasil diperbarui',
+            description: 'Draf artikel atau draf pembaruan pasca-terbit berhasil diperbarui',
             content: { 'application/json': { schema: { type: 'object', additionalProperties: true } } }
           }
         }
@@ -1050,8 +1122,8 @@ app.get('/api/terms/seller', async (c) => {
 
 // Rute Publik Dokumen Legal Statis (Menyesuaikan Portal Studio SEO atau Portal Mitra)
 app.get('/tos', (c) => {
-  const host = (c.req.header('x-forwarded-host') || c.req.header('host') || '').toLowerCase()
-  const isWriter = host.includes('seo.asisten-guru.id')
+  const host = (c.req.header('x-forwarded-host') || c.req.header('host') || '').split(',')[0].trim().split(':')[0].toLowerCase()
+  const isWriter = host === 'seo.asisten-guru.id' || host === 'asisten-guru.my.id'
   const docId = isWriter ? 'writer_terms' : 'seller_terms'
   return renderLegalDocumentResponse(c, docId, 'tos', '/tos')
 })
@@ -1132,27 +1204,49 @@ export default {
         }
       }
       
-      // 2. Trigger S2S Sync Queue di Hub (berjalan setiap interval cron)
+      // 2. Trigger S2S Sync Queue & Wallet Reconciler di Hub (berjalan setiap interval cron 15 menit)
       try {
         // S2S Token wajib menggunakan secret rahasia bersama (Audit #1)
         const s2sToken = env.S2S_INTERNAL_SECRET || ''
+        const hubBaseUrl = env.HUB_URL || 'https://asisten-guru.id'
         if (s2sToken) {
-          const res = await fetch(`${env.HUB_URL || 'https://asisten-guru.id'}/api/payment/sync-queue`, {
-            method: 'POST',
-            headers: { 'Authorization': `Bearer ${s2sToken}` }
-          });
-          
-          if (res.ok) {
-             const result = (await res.json()) as any;
-             console.log(`[S2S Queue] Status: OK, Processed: ${result.processed}, Success: ${result.success_count}`);
+          const [syncRes, reconcileRes] = await Promise.allSettled([
+            fetch(`${hubBaseUrl}/api/payment/sync-queue`, {
+              method: 'POST',
+              headers: { 'Authorization': `Bearer ${s2sToken}` }
+            }),
+            fetch(`${hubBaseUrl}/api/cron/reconcile-wallet?skip_sync_queue=1`, {
+              method: 'POST',
+              headers: { 'Authorization': `Bearer ${s2sToken}` }
+            })
+          ]);
+
+          if (syncRes.status === 'fulfilled') {
+            if (syncRes.value.ok) {
+              const result = (await syncRes.value.json()) as any;
+              console.log(`[S2S Queue] Status: OK, Processed: ${result.processed}, Success: ${result.success_count}`);
+            } else {
+              console.error(`[S2S Queue] Trigger failed with status: ${syncRes.value.status}`);
+            }
           } else {
-             console.error(`[S2S Queue] Trigger failed with status: ${res.status}`);
+            console.error('[S2S Queue] Request rejected:', syncRes.reason);
+          }
+
+          if (reconcileRes.status === 'fulfilled') {
+            if (reconcileRes.value.ok) {
+              const recJson = (await reconcileRes.value.json()) as any;
+              console.log(`[Wallet Reconciler] Status: OK, Summary:`, JSON.stringify(recJson?.summary || {}));
+            } else {
+              console.error(`[Wallet Reconciler] Trigger failed with status: ${reconcileRes.value.status}`);
+            }
+          } else {
+            console.error('[Wallet Reconciler] Request rejected:', reconcileRes.reason);
           }
         } else {
-          console.warn('[S2S Queue] Lewati sync-queue karena S2S_INTERNAL_SECRET belum dikonfigurasi.');
+          console.warn('[S2S Queue] Lewati sync-queue & reconcile-wallet karena S2S_INTERNAL_SECRET belum dikonfigurasi.');
         }
       } catch (err) {
-        console.error('Gagal men-trigger S2S Queue Hub:', err);
+        console.error('Gagal men-trigger S2S Queue / Reconciler Hub:', err);
       }
     })())
   }

@@ -15,7 +15,7 @@ export const RESERVED_STORE_SLUGS = new Set([
   'author', 'penulis', 'user', 'users', 'seller', 'mitra', 'guru',
   'media', 'image', 'images', 'assets', 'static', 'public', 'uploads',
   // SEO & Technical
-  'sitemap', 'robots', 'favicon', 'manifest', 'feed', 'rss', 's', 'sso', 'sso-redirect',
+  'www', 'sitemap', 'robots', 'favicon', 'manifest', 'feed', 'rss', 's', 'sso', 'sso-redirect',
   // Static Pages & Legal
   'privacy', 'kebijakan-privasi', 'terms', 'syarat-ketentuan',
   'bantuan', 'faq', 'help', 'contact', 'kontak', 'about', 'tentang', 'harga',

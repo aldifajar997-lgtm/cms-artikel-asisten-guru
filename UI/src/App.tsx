@@ -357,8 +357,9 @@ export default function App() {
   // Initialization: Check URL tokens (Reset password or Hub SSO callback) and Auth status
   useEffect(() => {
     const initializeApp = async () => {
-      // Safeguard Domain Canonical: Lemparkan pengunjung asisten-guru.my.id ke domain resmi seo.asisten-guru.id
-      if (window.location.hostname === 'asisten-guru.my.id') {
+      // Safeguard Domain Canonical: Lemparkan pengunjung asisten-guru.my.id, www.*, atau *.pages.dev ke domain resmi seo.asisten-guru.id
+      const currentHost = window.location.hostname.toLowerCase();
+      if (currentHost === 'asisten-guru.my.id' || currentHost.startsWith('www.') || currentHost.endsWith('.pages.dev')) {
         window.location.replace('https://seo.asisten-guru.id' + window.location.pathname + window.location.search + window.location.hash);
         return;
       }

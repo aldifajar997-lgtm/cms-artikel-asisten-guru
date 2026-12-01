@@ -111,8 +111,9 @@ function AppContent() {
   // Sesi Inisialisasi Cepat: Hanya verifikasi sesi & profil user tanpa memblokir ratusan KB produk
   useEffect(() => {
     const initSession = async () => {
-      // Safeguard Domain Canonical: Lemparkan pengunjung mitra.asisten-guru.my.id ke domain resmi mitra.asisten-guru.id
-      if (window.location.hostname === 'mitra.asisten-guru.my.id') {
+      // Safeguard Domain Canonical: Lemparkan pengunjung mitra.asisten-guru.my.id, www.*, atau *.pages.dev ke domain resmi mitra.asisten-guru.id
+      const currentHost = window.location.hostname.toLowerCase();
+      if (currentHost === 'mitra.asisten-guru.my.id' || currentHost.startsWith('www.') || currentHost.endsWith('.pages.dev')) {
         window.location.replace('https://mitra.asisten-guru.id' + window.location.pathname + window.location.search + window.location.hash);
         return;
       }

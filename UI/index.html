@@ -5,7 +5,7 @@
     <script>
       (function() {
         var h = window.location.hostname.toLowerCase();
-        if (h === 'asisten-guru.my.id') {
+        if (h === 'asisten-guru.my.id' || h.indexOf('www.') === 0 || h.endsWith('.pages.dev')) {
           var meta = document.createElement('meta');
           meta.name = 'robots';
           meta.content = 'noindex, nofollow, noarchive';

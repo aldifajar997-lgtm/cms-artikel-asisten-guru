@@ -182,7 +182,7 @@ export const renderLegalDocumentResponse = async (
     if (cachedHtml) {
       c.header('Content-Type', 'text/html; charset=UTF-8')
       c.header('Cache-Control', 'public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400')
-      c.header('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; script-src 'self' 'unsafe-inline'; frame-ancestors 'self'")
+      c.header('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https://asisten-guru.id https://seo.asisten-guru.id https://mitra.asisten-guru.id https://asisten-guru.my.id https://cms.asisten-guru.my.id https://mitra.asisten-guru.my.id; script-src 'self' 'unsafe-inline'; frame-ancestors 'self'")
       c.header('X-Frame-Options', 'SAMEORIGIN')
       return c.html(cachedHtml)
     }
@@ -210,7 +210,7 @@ export const renderLegalDocumentResponse = async (
 
     c.header('Content-Type', 'text/html; charset=UTF-8')
     c.header('Cache-Control', 'public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400')
-    c.header('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; script-src 'self' 'unsafe-inline'; frame-ancestors 'self'")
+    c.header('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https://asisten-guru.id https://seo.asisten-guru.id https://mitra.asisten-guru.id https://asisten-guru.my.id https://cms.asisten-guru.my.id https://mitra.asisten-guru.my.id; script-src 'self' 'unsafe-inline'; frame-ancestors 'self'")
     c.header('X-Frame-Options', 'SAMEORIGIN')
     return c.html(html)
   } catch (err) {

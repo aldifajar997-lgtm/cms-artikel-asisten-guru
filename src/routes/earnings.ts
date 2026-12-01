@@ -56,8 +56,8 @@ export async function getActiveFeePolicy(db: any, sellerId?: string) {
           FROM seller_fee_overrides
           WHERE seller_id = ?
             AND status = 'active'
-            AND valid_from <= datetime('now')
-            AND (valid_until IS NULL OR valid_until >= datetime('now'))
+            AND (valid_from IS NULL OR datetime(valid_from) <= datetime('now'))
+            AND (valid_until IS NULL OR datetime(valid_until) >= datetime('now'))
           ORDER BY created_at DESC LIMIT 1
         `).bind(sellerId).first().catch((err: any) => {
           if (String(err?.message || '').toLowerCase().includes('no such table')) return null
@@ -1670,18 +1670,23 @@ earnings.put(
         }
       }
 
-      // 2. Hub berhasil memproses refund -> Terapkan pembatalan transaksi dan status komplain di CMS secara atomik
+      // 2. Hub berhasil memproses refund -> Terapkan pembatalan transaksi dan status komplain di CMS secara atomik (CAS)
       const dbProducts = c.env.DB_PRODUCTS || c.env.DB
+      const casComplaintRes = await dbTransactions.prepare(`
+        UPDATE order_complaints
+        SET status = 'resolved_refunded', admin_notes = ?, resolved_by = ?, resolved_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND status NOT IN ('resolved_refunded', 'resolved_rejected')
+      `).bind(admin_notes || null, user.id, id).run()
+
+      if (!casComplaintRes.meta?.changes || casComplaintRes.meta.changes === 0) {
+        return c.json({ message: 'Komplain ini sudah diselesaikan sebelumnya.' })
+      }
+
       const refundBatch = [
-        dbTransactions.prepare(`
-          UPDATE order_complaints
-          SET status = 'resolved_refunded', admin_notes = ?, resolved_by = ?, resolved_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `).bind(admin_notes || null, user.id, id),
         dbTransactions.prepare(`
           UPDATE sale_transactions
           SET status = 'refunded', dispute_status = 'refunded', withdrawal_request_id = NULL
-          WHERE id = ?
+          WHERE id = ? AND status != 'refunded'
         `).bind(complaint.transaction_id)
       ]
 

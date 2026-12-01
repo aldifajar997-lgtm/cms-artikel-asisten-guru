@@ -13,21 +13,24 @@ const AUTH_CODE_TTL_MS = 2 * 60 * 1000 // 2 menit untuk pertukaran authorization
 const MCP_TOKEN_TTL_DAYS = 30 // 30 hari masa aktif token MCP hasil OAuth PKCE
 const MAX_ACTIVE_KEYS_PER_USER = 5
 
-const ALLOWED_NATIVE_SCHEMES = new Set([
-  'claude:',
-  'chatgpt:',
-  'openai:'
-])
+const ALLOWED_NATIVE_CALLBACK_PATTERNS = [
+  /^claude:\/\/claude\.ai\/api\/mcp\/auth_callback$/i,
+  /^claude:\/\/(?:oauth|callback|auth|mcp)(?:\/[a-zA-Z0-9._\-\/]*)?$/i,
+  /^chatgpt:\/\/(?:oauth|callback|auth|mcp)(?:\/[a-zA-Z0-9._\-\/]*)?$/i,
+  /^openai:\/\/(?:oauth|callback|auth|mcp)(?:\/[a-zA-Z0-9._\-\/]*)?$/i
+]
 
 const ALLOWED_HTTPS_CALLBACK_HOSTS = new Set([
   'claude.ai',
-  'www.claude.ai',
   'chatgpt.com',
   'chat.openai.com',
   'platform.openai.com',
   'asisten-guru.id',
   'seo.asisten-guru.id',
-  'mitra.asisten-guru.id'
+  'mitra.asisten-guru.id',
+  'asisten-guru.my.id',
+  'cms.asisten-guru.my.id',
+  'mitra.asisten-guru.my.id'
 ])
 
 function escapeHtml(raw: string): string {
@@ -117,8 +120,12 @@ function isValidClientRedirectUri(uri: string): boolean {
       return false
     }
 
-    // 3. Custom URI scheme khusus platform AI Content Assistant resmi (Claude, ChatGPT/OpenAI)
-    if (ALLOWED_NATIVE_SCHEMES.has(protocol)) {
+    // 3. Custom URI scheme khusus platform AI Content Assistant resmi tanpa wildcard *
+    if (
+      !uri.includes('*') &&
+      !uri.includes('..') &&
+      ALLOWED_NATIVE_CALLBACK_PATTERNS.some((pattern) => pattern.test(uri))
+    ) {
       return true
     }
 

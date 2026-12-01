@@ -54,16 +54,16 @@ export function resolveMaskedPublicOrigin(
     .split(',')[0]
     .trim()
     .toLowerCase()
+  const hostOnly = forwardedHost.split(':')[0]
   const portalHint = (c.req.query('portal') || '').toLowerCase()
 
-  const isLocalDev =
-    forwardedHost.startsWith('localhost') || forwardedHost.startsWith('127.0.0.1')
+  const isLocalDev = hostOnly === 'localhost' || hostOnly === '127.0.0.1'
 
   // HARDENING: Query param ?portal= hanya diizinkan pada lingkungan local dev.
-  // Di produksi, portalDomain ditentukan mutlak dari hostname (mitra.asisten-guru.id vs seo.asisten-guru.id).
+  // Di produksi, portalDomain ditentukan mutlak dari hostname resmi (mitra.asisten-guru.id vs seo.asisten-guru.id).
   const isSellerPortal = isLocalDev
-    ? forwardedHost.startsWith('mitra.') || portalHint === 'seller' || portalHint === 'mitra'
-    : forwardedHost.startsWith('mitra.')
+    ? portalHint === 'seller' || portalHint === 'mitra'
+    : hostOnly === 'mitra.asisten-guru.id' || hostOnly === 'mitra.asisten-guru.my.id'
 
   if (isLocalDev) {
     return {

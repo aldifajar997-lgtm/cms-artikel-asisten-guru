@@ -628,8 +628,8 @@ export function calculateSEOAnalysis(
     });
   }
 
-  // 8. Tautan Internal (Internal Links) (10 Poin)
-  const internalLinksRegex = /<a\s+(?:[^>]{0,500}?\s+)?href=(["'])(?:\/|https?:\/\/(?:www\.)?(?:asisten-guru\.id|seo\.asisten-guru\.id))[^"']{0,1000}\1/gi;
+  // 8. Tautan Internal (Internal Links) (10 Poin — Tanpa skema www, sesuai domain resmi asisten-guru.id)
+  const internalLinksRegex = /<a\s+(?:[^>]{0,500}?\s+)?href=(["'])(?:\/(?!\/)|https?:\/\/(?:asisten-guru\.id|seo\.asisten-guru\.id|mitra\.asisten-guru\.id)(?:\/|(?=\1)))[^"']{0,1000}\1/gi;
   const internalLinksMatch = safeContent.match(internalLinksRegex) || [];
   const internalLinksCount = internalLinksMatch.length;
   if (internalLinksCount >= 2) {

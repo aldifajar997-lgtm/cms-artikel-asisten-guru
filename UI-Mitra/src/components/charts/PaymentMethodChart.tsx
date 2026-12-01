@@ -29,9 +29,9 @@ const PALETTE = ['#0D5B52', '#0284c7', '#059669', '#2563eb', '#7c3aed', '#ea580c
 
 const getMethodIcon = (method: string) => {
   const m = method.toLowerCase();
+  if (m === 'wallet' || m.startsWith('wallet+') || m.includes('pay')) return <Wallet className="w-3.5 h-3.5 text-emerald-600" />;
   if (m === 'qris') return <QrCode className="w-3.5 h-3.5 text-teal-600" />;
   if (m.includes('va') || m.includes('bill') || m.includes('bank')) return <Building2 className="w-3.5 h-3.5 text-sky-600" />;
-  if (m === 'wallet' || m.includes('pay')) return <Wallet className="w-3.5 h-3.5 text-emerald-600" />;
   return <CreditCard className="w-3.5 h-3.5 text-stone-500" />;
 };
 

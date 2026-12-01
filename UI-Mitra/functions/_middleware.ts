@@ -8,7 +8,7 @@ export async function onRequest(context: {
 }): Promise<Response> {
   const url = new URL(context.request.url);
   const host = url.hostname.toLowerCase();
-  const fwdHost = (context.request.headers.get('x-forwarded-host') || '').toLowerCase();
+  const fwdHost = (context.request.headers.get('x-forwarded-host') || '').split(',')[0].trim().split(':')[0].toLowerCase();
 
   // Keamanan Kritis: Blokir berkas arsip zip statis agar tidak ada kredensial yang bocor
   if (url.pathname.endsWith('.zip')) {
@@ -41,7 +41,7 @@ export async function onRequest(context: {
     // Alihkan browser (302 Redirect) ke halaman utama (/) domain resmi agar URL /mcp tidak terbuka di browser.
     if (isMcpRoute && isBrowserHtmlNav) {
       const publicOrigin =
-        fwdHost.includes('mitra.asisten-guru.id') || host === 'mitra.asisten-guru.my.id'
+        fwdHost === 'mitra.asisten-guru.id' || host === 'mitra.asisten-guru.my.id'
           ? 'https://mitra.asisten-guru.id'
           : url.origin;
       return Response.redirect(`${publicOrigin}/`, 302);
@@ -72,7 +72,7 @@ export async function onRequest(context: {
 
   // Jika request ini diteruskan oleh reverse proxy worker (mitra.asisten-guru.id),
   // jangan di-redirect agar proxy dapat mengambil aset HTML/JS/CSS secara transparan.
-  if (fwdHost.includes('mitra.asisten-guru.id')) {
+  if (fwdHost === 'mitra.asisten-guru.id') {
     const response = await context.next();
     const headers = new Headers(response.headers);
     headers.set('Link', `<https://mitra.asisten-guru.id${url.pathname}>; rel="canonical"`);
@@ -83,9 +83,9 @@ export async function onRequest(context: {
     });
   }
 
-  // Jika crawler atau bot mencoba membaca robots.txt di mitra.asisten-guru.my.id:
+  // Jika crawler atau bot mencoba membaca robots.txt di mitra.asisten-guru.my.id, www.*, atau *.pages.dev:
   // Tolak seluruh perayapan mesin pencari secara mutlak.
-  if (host === 'mitra.asisten-guru.my.id' && url.pathname.toLowerCase() === '/robots.txt') {
+  if ((host === 'mitra.asisten-guru.my.id' || host.startsWith('www.') || host.endsWith('.pages.dev')) && url.pathname.toLowerCase() === '/robots.txt') {
     return new Response("User-agent: *\nDisallow: /\n", {
       status: 200,
       headers: {
@@ -96,9 +96,9 @@ export async function onRequest(context: {
     });
   }
 
-  // Jika mitra atau user mengakses mitra.asisten-guru.my.id secara langsung:
+  // Jika mitra atau user mengakses mitra.asisten-guru.my.id, www.*, atau *.pages.dev secara langsung:
   // Berikan 301 Permanent Redirect ke mitra.asisten-guru.id disertai X-Robots-Tag noindex.
-  if (host === 'mitra.asisten-guru.my.id') {
+  if (host === 'mitra.asisten-guru.my.id' || host.startsWith('www.') || host.endsWith('.pages.dev')) {
     url.hostname = 'mitra.asisten-guru.id';
     url.protocol = 'https:';
     return new Response(null, {

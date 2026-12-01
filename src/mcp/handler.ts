@@ -163,6 +163,79 @@ function formatFriendlyToolResult(data: Record<string, unknown>, isError: boolea
   }
 }
 
+const REVISION_SELECT_COLUMNS_MCP = `
+  id, post_id, title, slug, excerpt, content, featured_image, featured_image_alt, featured_image_caption,
+  meta_title, meta_description, focus_keyword, secondary_keywords, seo_score, geo_score,
+  geo_original_angle, geo_comprehensive, word_count, reading_time_minutes, category_id, tag_ids,
+  status, initiated_by, writer_summary, editor_notes, requested_by, reviewed_by, reviewed_at,
+  base_version, version, created_at, updated_at
+`
+
+async function getActivePostRevisionForMcp(dbPosts: D1Database, postId: string): Promise<any | null> {
+  try {
+    const rev = await dbPosts
+      .prepare(
+        `SELECT ${REVISION_SELECT_COLUMNS_MCP}
+         FROM post_revisions
+         WHERE post_id = ? AND status IN ('draft', 'pending_review', 'revision_requested')
+         ORDER BY updated_at DESC LIMIT 1`
+      )
+      .bind(postId)
+      .first<any>()
+    return rev || null
+  } catch {
+    return null
+  }
+}
+
+async function findPostForMcpByIdOrSlug(
+  dbPosts: D1Database,
+  lookupKey: string,
+  userId: string
+): Promise<any | null> {
+  const direct = await dbPosts
+    .prepare(
+      `SELECT id, slug, title, excerpt, content, featured_image, featured_image_alt,
+              featured_image_caption, meta_title, meta_description, focus_keyword,
+              secondary_keywords, seo_score, geo_score, geo_original_angle,
+              geo_comprehensive, word_count, reading_time_minutes, author_id,
+              category_id, category_name, category_slug, status, curation_notes,
+              version, published_at, created_at, updated_at
+       FROM posts
+       WHERE id = ? OR slug = ?
+       ORDER BY CASE WHEN author_id = ? THEN 0 ELSE 1 END
+       LIMIT 1`
+    )
+    .bind(lookupKey, lookupKey, userId)
+    .first<any>()
+
+  if (direct) return direct
+
+  // Fallback: cari berdasarkan ID revisi atau slug baru di dalam post_revisions aktif
+  try {
+    const viaRev = await dbPosts
+      .prepare(
+        `SELECT p.id, p.slug, p.title, p.excerpt, p.content, p.featured_image, p.featured_image_alt,
+                p.featured_image_caption, p.meta_title, p.meta_description, p.focus_keyword,
+                p.secondary_keywords, p.seo_score, p.geo_score, p.geo_original_angle,
+                p.geo_comprehensive, p.word_count, p.reading_time_minutes, p.author_id,
+                p.category_id, p.category_name, p.category_slug, p.status, p.curation_notes,
+                p.version, p.published_at, p.created_at, p.updated_at
+         FROM posts p
+         JOIN post_revisions pr ON pr.post_id = p.id
+         WHERE (pr.id = ? OR pr.slug = ?)
+           AND pr.status IN ('draft', 'pending_review', 'revision_requested')
+         ORDER BY CASE WHEN p.author_id = ? THEN 0 ELSE 1 END
+         LIMIT 1`
+      )
+      .bind(lookupKey, lookupKey, userId)
+      .first<any>()
+    return viaRev || null
+  } catch {
+    return null
+  }
+}
+
 async function getMinPaidProductPrice(env: Bindings): Promise<number> {
   try {
     const dbTx = env.DB_TRANSACTIONS || env.DB
@@ -1030,19 +1103,19 @@ export function buildIsolatedMcpHandler(
           }
         )
 
-        // Tool: Perbarui Draf Artikel Milik Sendiri
+        // Tool: Perbarui Draf Artikel & Draf Pembaruan Pasca-Terbit Milik Sendiri
         server.registerTool(
           'update_draft_article',
           {
-            title: 'Perbarui Draf Artikel',
+            title: 'Perbarui Draf Artikel & Draf Pembaruan Pasca-Terbit',
             description:
-              'Memperbarui draf artikel milik akun penulis ini. Mendukung pembaruan penuh (content), pembaruan parsial terarah (find_text/replace_text, replacements, append_content, prepend_content) tanpa harus menulis ulang seluruh naskah panjang, maupun pengubahan metadata (judul, slug, kategori, tag, gambar sampul, SEO/GEO). Hanya artikel berstatus "draft" atau "revision" milik sendiri yang dapat diperbarui.',
+              'Memperbarui draf artikel ("draft" / "revision") maupun membuat/memperbarui draf pembaruan pasca-terbit (Staged Revision) untuk artikel yang sudah tayang ("published") milik akun penulis ini secara zero-downtime. Mendukung pembaruan penuh (content), pembaruan parsial terarah (find_text/replace_text, replacements, append_content, prepend_content) tanpa harus menulis ulang seluruh naskah panjang, serta pengubahan metadata (judul, slug, kategori, tag, gambar sampul, SEO/GEO, writer_summary). Artikel yang sedang berada di meja kurasi Editor ("pending_review") terkunci dan tidak dapat diubah.',
             inputSchema: z.object({
-              post_id: z.string().optional().describe('ID atau slug draf artikel yang akan diperbarui'),
+              post_id: z.string().optional().describe('ID atau slug artikel yang akan diperbarui'),
               id: z.string().optional().describe('Alias untuk post_id'),
-              target_slug: z.string().optional().describe('Slug draf artikel yang akan diperbarui (alternatif dari post_id)'),
+              target_slug: z.string().optional().describe('Slug artikel yang akan diperbarui (alternatif dari post_id)'),
               title: z.string().trim().min(5).max(255).optional().describe('Judul artikel (H1) baru (opsional)'),
-              slug: z.string().trim().max(200).optional().describe('Slug URL baru untuk draf artikel (opsional)'),
+              slug: z.string().trim().max(200).optional().describe('Slug URL baru untuk artikel (opsional)'),
               content: z.string().min(50).max(100000).optional().describe('Konten artikel lengkap dalam format HTML jika ingin mengganti keseluruhan naskah (opsional)'),
               find_text: z.string().optional().describe('Potongan teks atau HTML spesifik pada naskah lama yang ingin diganti (gunakan bersama replace_text untuk edit parsial)'),
               replace_text: z.string().optional().describe('Potongan teks atau HTML pengganti untuk find_text'),
@@ -1081,6 +1154,12 @@ export function buildIsolatedMcpHandler(
                 .describe(`Daftar kata kunci turunan / LSI (maksimal ${MAX_SECONDARY_KEYWORDS} kata kunci)`),
               has_original_angle: z.boolean().optional(),
               is_comprehensive: z.boolean().optional(),
+              writer_summary: z
+                .string()
+                .max(1000)
+                .optional()
+                .nullable()
+                .describe('Ringkasan perubahan yang dilakukan pada draf pembaruan pasca-terbit (maks 1000 karakter, membantu Editor memahami perbaikan saat kurasi)'),
               token: z
                 .string()
                 .optional()
@@ -1093,7 +1172,7 @@ export function buildIsolatedMcpHandler(
               return formatFriendlyToolResult(
                 {
                   success: false,
-                  message: 'Parameter post_id (atau id / target_slug) wajib disertakan untuk memperbarui draf artikel.'
+                  message: 'Parameter post_id (atau id / target_slug) wajib disertakan untuk memperbarui artikel.'
                 },
                 true
               )
@@ -1105,7 +1184,7 @@ export function buildIsolatedMcpHandler(
                 {
                   success: false,
                   message:
-                    'Akses ditolak: Memperbarui draf artikel memerlukan token MCP akun Asisten Guru Anda. Silakan hubungkan akun Anda atau sertakan token akun Anda (ag_writer_...).'
+                    'Akses ditolak: Memperbarui artikel memerlukan token MCP akun Asisten Guru Anda. Silakan hubungkan akun Anda atau sertakan token akun Anda (ag_writer_...).'
                 },
                 true
               )
@@ -1114,7 +1193,7 @@ export function buildIsolatedMcpHandler(
               return formatFriendlyToolResult(
                 {
                   success: false,
-                  message: 'Akses ditolak. Token Anda tidak memiliki izin untuk memperbarui draf artikel.'
+                  message: 'Akses ditolak. Token Anda tidak memiliki izin untuk memperbarui artikel.'
                 },
                 true
               )
@@ -1123,25 +1202,17 @@ export function buildIsolatedMcpHandler(
             try {
               const dbPosts = env.DB_POSTS || env.DB
               const dbMedia = env.DB_MEDIA || env.DB
-              const existing = await dbPosts
-                .prepare(
-                  `SELECT id, author_id, status, slug, version, title, content, excerpt,
-                          featured_image, featured_image_alt, featured_image_caption,
-                          meta_title, meta_description, focus_keyword, secondary_keywords,
-                          geo_original_angle, geo_comprehensive, category_id, category_name, category_slug
-                   FROM posts
-                   WHERE id = ? OR slug = ?
-                   ORDER BY CASE WHEN author_id = ? THEN 0 ELSE 1 END
-                   LIMIT 1`
-                )
-                .bind(lookupKey, lookupKey, activeSession.user.userId)
-                .first<any>()
+              const existing = await findPostForMcpByIdOrSlug(
+                dbPosts,
+                lookupKey,
+                activeSession.user.userId
+              )
 
               if (!existing) {
                 return formatFriendlyToolResult(
                   {
                     success: false,
-                    message: 'Draf artikel tidak ditemukan. Gunakan get_my_article_drafts untuk melihat daftar ID/slug draf Anda.'
+                    message: 'Artikel tidak ditemukan. Gunakan get_my_article_drafts untuk melihat daftar ID/slug artikel Anda.'
                   },
                   true
                 )
@@ -1154,24 +1225,85 @@ export function buildIsolatedMcpHandler(
                 return formatFriendlyToolResult(
                   {
                     success: false,
-                    message: 'Akses ditolak. Anda hanya diizinkan memperbarui draf artikel milik akun Anda sendiri.'
+                    message: 'Akses ditolak. Anda hanya diizinkan memperbarui artikel milik akun Anda sendiri.'
                   },
                   true
                 )
               }
 
-              // Anti-Curation Guard: Hanya status 'draft' atau 'revision' yang boleh diubah via MCP
-              if (existing.status !== 'draft' && existing.status !== 'revision') {
+              // Kunci Meja Kurasi Pra-Terbit: Artikel 'pending_review' tidak boleh diubah
+              if (existing.status === 'pending_review') {
                 return formatFriendlyToolResult(
                   {
                     success: false,
-                    message: `Artikel ini sedang berstatus "${existing.status}" dan tidak dapat diubah melalui MCP. Hanya artikel berstatus "draft" atau "revision" yang dapat disunting.`
+                    message:
+                      'Artikel ini sedang berada dalam antrean kurasi Editor ("pending_review") sehingga terkunci dari penyuntingan melalui MCP.'
                   },
                   true
                 )
               }
 
-              let workingContent = args.content !== undefined ? args.content : (existing.content || '')
+              if (
+                existing.status !== 'draft' &&
+                existing.status !== 'revision' &&
+                existing.status !== 'published'
+              ) {
+                return formatFriendlyToolResult(
+                  {
+                    success: false,
+                    message: `Artikel ini sedang berstatus "${existing.status}" dan tidak dapat diubah melalui MCP.`
+                  },
+                  true
+                )
+              }
+
+              const isPostPublishRevision = existing.status === 'published'
+              let activeRev: any | null = null
+
+              if (isPostPublishRevision) {
+                activeRev = await getActivePostRevisionForMcp(dbPosts, targetId)
+                // Kunci Meja Kurasi Pasca-Terbit: Jika draf pembaruan sedang ditinjau Editor ('pending_review'), tolak perubahan
+                if (activeRev && activeRev.status === 'pending_review') {
+                  return formatFriendlyToolResult(
+                    {
+                      success: false,
+                      message:
+                        'Usulan pembaruan untuk artikel terbit ini sedang berada dalam antrean kurasi Redaksi ("pending_review") sehingga terkunci. Jika ingin menyunting kembali via MCP, silakan tarik pengajuan pembaruan terlebih dahulu melalui dasbor penulis.'
+                    },
+                    true
+                  )
+                }
+
+                // Cek kuota draf pembaruan aktif milik penulis saat membuat baris post_revisions baru
+                if (!activeRev) {
+                  const revDraftCount = await dbPosts
+                    .prepare(
+                      `SELECT COUNT(*) as total
+                       FROM post_revisions pr
+                       JOIN posts p ON p.id = pr.post_id
+                       WHERE p.author_id = ? AND pr.status = 'draft' AND pr.initiated_by = 'writer'`
+                    )
+                    .bind(activeSession.user.userId)
+                    .first<{ total: number }>()
+                    .catch(() => ({ total: 0 }))
+
+                  if ((revDraftCount?.total || 0) >= MAX_ACTIVE_DRAFTS_PER_USER) {
+                    return formatFriendlyToolResult(
+                      {
+                        success: false,
+                        message: `Anda telah mencapai batas maksimal ${MAX_ACTIVE_DRAFTS_PER_USER} draf pembaruan artikel aktif. Silakan ajukan kurasi atau batalkan draf pembaruan yang tidak terpakai melalui dasbor.`
+                      },
+                      true
+                    )
+                  }
+                }
+              }
+
+              // Baseline diambil dari activeRev (jika sedang menyunting draf pembaruan pasca-terbit) atau dari existing post
+              const baseline = isPostPublishRevision && activeRev ? activeRev : existing
+              const baseContent = String(baseline.content || '')
+
+              let workingContent = args.content !== undefined ? args.content : baseContent
 
               if (args.find_text !== undefined && args.find_text.length > 0 && args.replace_text !== undefined) {
                 if (!workingContent.includes(args.find_text)) {
@@ -1179,7 +1311,7 @@ export function buildIsolatedMcpHandler(
                     {
                       success: false,
                       message:
-                        'Teks atau elemen yang dicari (find_text) tidak ditemukan di dalam naskah draf saat ini. Panggil get_draft_article_detail terlebih dahulu untuk memastikan teks yang ingin diganti sesuai dengan isi naskah.'
+                        'Teks atau elemen yang dicari (find_text) tidak ditemukan di dalam naskah kerja saat ini. Panggil get_draft_article_detail terlebih dahulu untuk memastikan teks yang ingin diganti sesuai dengan isi naskah.'
                     },
                     true
                   )
@@ -1193,7 +1325,7 @@ export function buildIsolatedMcpHandler(
                     return formatFriendlyToolResult(
                       {
                         success: false,
-                        message: `Bagian teks "${item.find.slice(0, 80)}" tidak ditemukan di dalam naskah draf saat ini. Panggil get_draft_article_detail terlebih dahulu untuk melihat isi persis naskah.`
+                        message: `Bagian teks "${item.find.slice(0, 80)}" tidak ditemukan di dalam naskah kerja saat ini. Panggil get_draft_article_detail terlebih dahulu untuk melihat isi persis naskah.`
                       },
                       true
                     )
@@ -1228,10 +1360,10 @@ export function buildIsolatedMcpHandler(
                 args.prepend_content !== undefined ||
                 args.append_content !== undefined
 
-              const cleanTitle = args.title !== undefined ? stripHtml(args.title) : (existing.title || '')
+              const cleanTitle = args.title !== undefined ? stripHtml(args.title) : (baseline.title || existing.title || '')
               const cleanContent = contentWasModified
                 ? sanitizeMcpHtml(workingContent)
-                : (existing.content || '')
+                : baseContent
               const plainContentText = stripHtml(cleanContent)
 
               if (cleanTitle.length < 5) {
@@ -1255,7 +1387,10 @@ export function buildIsolatedMcpHandler(
               }
 
               if (contentWasModified) {
-                const extImgCheck = await verifyExternalImagesForMcp(cleanContent, existing.content)
+                const combinedBaselineHtml = activeRev
+                  ? `${existing.content || ''}\n${activeRev.content || ''}`
+                  : existing.content
+                const extImgCheck = await verifyExternalImagesForMcp(cleanContent, combinedBaselineHtml)
                 if (!extImgCheck.ok) {
                   return formatFriendlyToolResult(
                     {
@@ -1279,21 +1414,34 @@ export function buildIsolatedMcpHandler(
               }
 
               // Resolusi slug baru jika diminta diubah
-              let finalSlug = String(existing.slug)
-              if (args.slug !== undefined && args.slug.trim() && args.slug.trim() !== existing.slug) {
+              const currentBaselineSlug = String(baseline.slug || existing.slug)
+              let finalSlug = currentBaselineSlug
+              if (args.slug !== undefined && args.slug.trim() && args.slug.trim() !== currentBaselineSlug) {
                 const requestedSlug = generateCleanSlug(args.slug.trim())
-                if (requestedSlug !== existing.slug) {
+                if (requestedSlug !== currentBaselineSlug) {
                   const slugClash = await dbPosts
                     .prepare('SELECT id FROM posts WHERE slug = ? AND id != ? LIMIT 1')
                     .bind(requestedSlug, targetId)
                     .first<{ id: string }>()
-                  finalSlug = slugClash
-                    ? `${requestedSlug}-${crypto.randomUUID().slice(0, 6)}`
-                    : requestedSlug
+                  if (slugClash) {
+                    if (isPostPublishRevision) {
+                      return formatFriendlyToolResult(
+                        {
+                          success: false,
+                          message:
+                            'Slug URL yang diusulkan sudah digunakan oleh artikel lain. Gunakan slug yang unik atau pertahankan slug artikel terbit saat ini agar indeks SEO tetap terjaga.'
+                        },
+                        true
+                      )
+                    }
+                    finalSlug = `${requestedSlug}-${crypto.randomUUID().slice(0, 6)}`
+                  } else {
+                    finalSlug = requestedSlug
+                  }
                 }
               }
 
-              let verifiedFeaturedImage: string | null = existing.featured_image
+              let verifiedFeaturedImage: string | null = baseline.featured_image ?? existing.featured_image ?? null
               if (args.featured_image !== undefined) {
                 if (args.featured_image && args.featured_image.trim()) {
                   const featuredImgCheck = await verifyAndNormalizeArticleFeaturedImage(
@@ -1319,19 +1467,19 @@ export function buildIsolatedMcpHandler(
 
               const cleanExcerpt = args.excerpt !== undefined
                 ? (args.excerpt ? stripHtml(args.excerpt) : null)
-                : existing.excerpt
+                : (baseline.excerpt ?? null)
 
               const cleanMetaTitle = args.meta_title !== undefined
                 ? (args.meta_title ? stripHtml(args.meta_title) : null)
-                : existing.meta_title
+                : (baseline.meta_title ?? null)
 
               const cleanMetaDesc = args.meta_description !== undefined
                 ? (args.meta_description ? stripHtml(args.meta_description) : null)
-                : existing.meta_description
+                : (baseline.meta_description ?? null)
 
               const cleanFocusKw = args.focus_keyword !== undefined
                 ? (args.focus_keyword ? stripHtml(args.focus_keyword) : null)
-                : existing.focus_keyword
+                : (baseline.focus_keyword ?? null)
 
               let cleanSecondaryKws: string[] = []
               if (args.secondary_keywords !== undefined) {
@@ -1345,9 +1493,11 @@ export function buildIsolatedMcpHandler(
                     true
                   )
                 }
-              } else if (existing.secondary_keywords) {
+              } else if (baseline.secondary_keywords) {
                 try {
-                  const parsed = JSON.parse(existing.secondary_keywords)
+                  const parsed = typeof baseline.secondary_keywords === 'string'
+                    ? JSON.parse(baseline.secondary_keywords)
+                    : baseline.secondary_keywords
                   cleanSecondaryKws = normalizeSecondaryKeywords(
                     Array.isArray(parsed) ? parsed : [],
                     stripHtml
@@ -1359,13 +1509,13 @@ export function buildIsolatedMcpHandler(
 
               const cleanFeaturedAlt = args.featured_image_alt !== undefined
                 ? (args.featured_image_alt ? stripHtml(args.featured_image_alt) : null)
-                : existing.featured_image_alt
+                : (baseline.featured_image_alt ?? null)
 
               const cleanFeaturedCaption = args.featured_image_caption !== undefined
                 ? (args.featured_image_caption ? stripHtml(args.featured_image_caption) : null)
-                : existing.featured_image_caption
+                : (baseline.featured_image_caption ?? null)
 
-              let categoryId: string | null = existing.category_id
+              let categoryId: string | null = baseline.category_id ?? null
               let categoryName: string | null = existing.category_name
               let categorySlug: string | null = existing.category_slug
 
@@ -1402,11 +1552,11 @@ export function buildIsolatedMcpHandler(
 
               const hasOriginalAngle = args.has_original_angle !== undefined
                 ? Boolean(args.has_original_angle)
-                : Boolean(existing.geo_original_angle)
+                : Boolean(baseline.geo_original_angle)
 
               const isComprehensive = args.is_comprehensive !== undefined
                 ? Boolean(args.is_comprehensive)
-                : Boolean(existing.geo_comprehensive)
+                : Boolean(baseline.geo_comprehensive)
 
               const analysis = analyzeArticleSeoGeo({
                 title: cleanTitle,
@@ -1422,6 +1572,213 @@ export function buildIsolatedMcpHandler(
                 is_comprehensive: isComprehensive
               })
 
+              // =========================================================================
+              // CABANG 1: ZERO-DOWNTIME STAGED REVISION (UNTUK ARTIKEL SUDAH TERBIT)
+              // =========================================================================
+              if (isPostPublishRevision) {
+                let resolvedRevTagIds: string[] = []
+                if (args.tag_ids !== undefined || args.tags !== undefined) {
+                  const rawTagList: string[] = [
+                    ...(args.tag_ids || []),
+                    ...(Array.isArray(args.tags)
+                      ? args.tags
+                      : typeof args.tags === 'string'
+                      ? args.tags.split(',')
+                      : [])
+                  ]
+                    .map((t) => String(t).trim())
+                    .filter(Boolean)
+                  const uniqueTagInputs = Array.from(new Set(rawTagList)).slice(0, 30)
+                  if (uniqueTagInputs.length > 0) {
+                    const tagLookups = await dbPosts.batch(
+                      uniqueTagInputs.map((tagIdentifier) =>
+                        dbPosts
+                          .prepare(
+                            `SELECT id FROM tags
+                             WHERE id = ? OR LOWER(slug) = LOWER(?) OR LOWER(name) = LOWER(?)
+                             LIMIT 1`
+                          )
+                          .bind(tagIdentifier, tagIdentifier, tagIdentifier)
+                      )
+                    )
+                    for (const res of tagLookups) {
+                      const firstTag = (res.results || [])[0] as { id?: string } | undefined
+                      if (firstTag?.id && !resolvedRevTagIds.includes(firstTag.id)) {
+                        resolvedRevTagIds.push(firstTag.id)
+                      }
+                    }
+                  }
+                } else if (activeRev && activeRev.tag_ids) {
+                  try {
+                    const parsed = typeof activeRev.tag_ids === 'string'
+                      ? JSON.parse(activeRev.tag_ids)
+                      : activeRev.tag_ids
+                    if (Array.isArray(parsed)) {
+                      resolvedRevTagIds = parsed.filter((x: any) => typeof x === 'string' && x.trim().length > 0)
+                    }
+                  } catch {
+                    resolvedRevTagIds = []
+                  }
+                } else {
+                  const liveTagsRes = await dbPosts
+                    .prepare('SELECT tag_id FROM post_tags WHERE post_id = ?')
+                    .bind(targetId)
+                    .all<{ tag_id: string }>()
+                  resolvedRevTagIds = (liveTagsRes.results || [])
+                    .map((t) => t.tag_id)
+                    .filter(Boolean)
+                }
+
+                // Anti-Bypass: Tugas pembaruan dari Redaksi ('revision_requested' / initiated_by = 'editor')
+                // wajib tetap berstatus 'revision_requested' agar tidak hilang dari pantauan Editor.
+                const isEditorialTask = Boolean(
+                  activeRev &&
+                    (activeRev.status === 'revision_requested' ||
+                      activeRev.initiated_by === 'editor' ||
+                      Boolean(activeRev.requested_by))
+                )
+                const targetRevStatus = isEditorialTask ? 'revision_requested' : 'draft'
+
+                const finalWriterSummary =
+                  args.writer_summary !== undefined
+                    ? args.writer_summary
+                      ? stripHtml(args.writer_summary).slice(0, 1000)
+                      : null
+                    : (activeRev?.writer_summary || null)
+
+                const secondaryKwJson = cleanSecondaryKws.length > 0 ? JSON.stringify(cleanSecondaryKws) : null
+                const tagIdsJson = JSON.stringify(resolvedRevTagIds)
+
+                let finalRevisionId = activeRev ? String(activeRev.id) : crypto.randomUUID()
+                let nextRevVersion = 1
+
+                if (activeRev) {
+                  const currentRevVersion = Number(activeRev.version) || 1
+                  nextRevVersion = currentRevVersion + 1
+                  const updRes = await dbPosts
+                    .prepare(
+                      `UPDATE post_revisions SET
+                        title = ?, slug = ?, excerpt = ?, content = ?,
+                        featured_image = ?, featured_image_alt = ?, featured_image_caption = ?,
+                        meta_title = ?, meta_description = ?, focus_keyword = ?, secondary_keywords = ?,
+                        seo_score = ?, geo_score = ?, geo_original_angle = ?, geo_comprehensive = ?,
+                        word_count = ?, reading_time_minutes = ?, category_id = ?, tag_ids = ?,
+                        status = ?, writer_summary = ?,
+                        updated_at = CURRENT_TIMESTAMP, version = COALESCE(version, 1) + 1
+                       WHERE id = ? AND version = ? AND status IN ('draft', 'revision_requested')`
+                    )
+                    .bind(
+                      cleanTitle,
+                      finalSlug,
+                      cleanExcerpt || cleanMetaDesc,
+                      cleanContent,
+                      verifiedFeaturedImage,
+                      cleanFeaturedAlt,
+                      cleanFeaturedCaption,
+                      cleanMetaTitle,
+                      cleanMetaDesc,
+                      cleanFocusKw,
+                      secondaryKwJson,
+                      analysis.seo.score,
+                      analysis.geo.score,
+                      hasOriginalAngle ? 1 : 0,
+                      isComprehensive ? 1 : 0,
+                      analysis.seo.wordCount,
+                      analysis.seo.readingTime,
+                      categoryId,
+                      tagIdsJson,
+                      targetRevStatus,
+                      finalWriterSummary,
+                      finalRevisionId,
+                      currentRevVersion
+                    )
+                    .run()
+
+                  if (!updRes.meta?.changes) {
+                    return formatFriendlyToolResult(
+                      {
+                        success: false,
+                        message:
+                          'Gagal menyimpan draf pembaruan karena status atau versi revisi baru saja berubah di sesi lain. Panggil get_draft_article_detail kembali.'
+                      },
+                      true
+                    )
+                  }
+                } else {
+                  await dbPosts
+                    .prepare(
+                      `INSERT INTO post_revisions (
+                        id, post_id, title, slug, excerpt, content,
+                        featured_image, featured_image_alt, featured_image_caption,
+                        meta_title, meta_description, focus_keyword, secondary_keywords,
+                        seo_score, geo_score, geo_original_angle, geo_comprehensive,
+                        word_count, reading_time_minutes, category_id, tag_ids,
+                        status, initiated_by, writer_summary, editor_notes,
+                        base_version, version
+                      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 'writer', ?, NULL, ?, 1)`
+                    )
+                    .bind(
+                      finalRevisionId,
+                      targetId,
+                      cleanTitle,
+                      finalSlug,
+                      cleanExcerpt || cleanMetaDesc,
+                      cleanContent,
+                      verifiedFeaturedImage,
+                      cleanFeaturedAlt,
+                      cleanFeaturedCaption,
+                      cleanMetaTitle,
+                      cleanMetaDesc,
+                      cleanFocusKw,
+                      secondaryKwJson,
+                      analysis.seo.score,
+                      analysis.geo.score,
+                      hasOriginalAngle ? 1 : 0,
+                      isComprehensive ? 1 : 0,
+                      analysis.seo.wordCount,
+                      analysis.seo.readingTime,
+                      categoryId,
+                      tagIdsJson,
+                      finalWriterSummary,
+                      Number(existing.version) || 1
+                    )
+                    .run()
+                }
+
+                return formatFriendlyToolResult({
+                  success: true,
+                  message: activeRev
+                    ? 'Draf pembaruan pasca-terbit (Staged Revision) berhasil diperbarui. Artikel yang sedang tayang di publik tetap aman dan tidak terganggu. Silakan tinjau dan klik "Ajukan Pembaruan" di dasbor penulis ketika sudah siap dikurasi Redaksi.'
+                    : 'Draf pembaruan pasca-terbit (Staged Revision) baru berhasil dibuat. Artikel yang sedang tayang di publik tetap aman dan tidak terganggu. Silakan tinjau dan klik "Ajukan Pembaruan" di dasbor penulis ketika sudah siap dikurasi Redaksi.',
+                  data: {
+                    post_id: targetId,
+                    id: targetId,
+                    revision_id: finalRevisionId,
+                    edit_mode: 'post_publish_revision',
+                    slug: finalSlug,
+                    live_slug: existing.slug,
+                    title: cleanTitle,
+                    post_status: 'published',
+                    revision_status: targetRevStatus,
+                    writer_summary: finalWriterSummary,
+                    editor_notes: activeRev?.editor_notes || null,
+                    version: nextRevVersion,
+                    seo_score: analysis.seo.score,
+                    geo_score: analysis.geo.score,
+                    word_count: analysis.seo.wordCount,
+                    reading_time_minutes: analysis.seo.readingTime,
+                    is_club_85_achieved: analysis.is_club_85_achieved,
+                    summary_verdict: analysis.summary_verdict,
+                    actionable_recommendations: analysis.actionable_recommendations
+                  }
+                })
+              }
+
+              // =========================================================================
+              // CABANG 2: PENYUNTINGAN DRAF PRA-TERBIT ('draft' / 'revision')
+              // =========================================================================
+              // Pertahankan status 'revision' jika artikel memang sedang dalam status revisi pra-terbit dari Editor
+              const preservedPrePublishStatus = existing.status === 'revision' ? 'revision' : 'draft'
               const stmts: D1PreparedStatement[] = []
               stmts.push(
                 dbPosts
@@ -1433,7 +1790,7 @@ export function buildIsolatedMcpHandler(
                       seo_score = ?, geo_score = ?, geo_original_angle = ?, geo_comprehensive = ?,
                       word_count = ?, reading_time_minutes = ?,
                       category_id = ?, category_name = ?, category_slug = ?,
-                      status = 'draft',
+                      status = CASE WHEN status = 'revision' THEN 'revision' ELSE 'draft' END,
                       version = COALESCE(version, 1) + 1,
                       updated_at = CURRENT_TIMESTAMP
                      WHERE id = ? AND author_id = ? AND status IN ('draft', 'revision')`
@@ -1504,13 +1861,17 @@ export function buildIsolatedMcpHandler(
 
               return formatFriendlyToolResult({
                 success: true,
-                message: 'Draf artikel berhasil diperbarui.',
+                message:
+                  preservedPrePublishStatus === 'revision'
+                    ? 'Perbaikan artikel pra-terbit berhasil disimpan. Silakan ajukan kembali ke Redaksi melalui dasbor penulis.'
+                    : 'Draf artikel berhasil diperbarui.',
                 data: {
                   post_id: targetId,
                   id: targetId,
+                  edit_mode: 'direct_draft',
                   slug: finalSlug,
                   title: cleanTitle,
-                  status: 'draft',
+                  status: preservedPrePublishStatus,
                   version: Number(existing.version || 1) + 1,
                   seo_score: analysis.seo.score,
                   geo_score: analysis.geo.score,
@@ -1525,7 +1886,7 @@ export function buildIsolatedMcpHandler(
               return formatFriendlyToolResult(
                 {
                   success: false,
-                  message: 'Terjadi kendala saat memperbarui draf artikel.'
+                  message: 'Terjadi kendala saat memperbarui artikel.'
                 },
                 true
               )
@@ -1533,17 +1894,17 @@ export function buildIsolatedMcpHandler(
           }
         )
 
-        // Tool: Ambil Isi & Detail Draf Artikel Lengkap
+        // Tool: Ambil Isi & Detail Draf Artikel / Draf Pembaruan Pasca-Terbit Lengkap
         server.registerTool(
           'get_draft_article_detail',
           {
-            title: 'Lihat Detail & Isi Lengkap Draf Artikel',
+            title: 'Lihat Detail & Isi Lengkap Artikel / Draf Pembaruan',
             description:
-              'Mengambil isi naskah lengkap (HTML), judul, metadata SEO/GEO, kategori, tag, dan status kurasi dari sebuah draf artikel milik akun Anda berdasarkan ID maupun slug.',
+              'Mengambil isi naskah lengkap (HTML), judul, metadata SEO/GEO, kategori, tag, catatan kurasi/revisi Editor, dan status draf pembaruan pasca-terbit (post_revisions) dari sebuah artikel milik akun Anda berdasarkan ID maupun slug.',
             inputSchema: z.object({
-              post_id: z.string().optional().describe('ID atau slug draf artikel yang ingin dibaca'),
+              post_id: z.string().optional().describe('ID atau slug artikel yang ingin dibaca'),
               id: z.string().optional().describe('Alias untuk post_id'),
-              slug: z.string().optional().describe('Slug draf artikel yang ingin dibaca (alternatif dari post_id)'),
+              slug: z.string().optional().describe('Slug artikel yang ingin dibaca (alternatif dari post_id)'),
               token: z
                 .string()
                 .optional()
@@ -1556,7 +1917,7 @@ export function buildIsolatedMcpHandler(
               return formatFriendlyToolResult(
                 {
                   success: false,
-                  message: 'Parameter post_id, id, atau slug wajib diisi untuk melihat detail draf artikel.'
+                  message: 'Parameter post_id, id, atau slug wajib diisi untuk melihat detail artikel.'
                 },
                 true
               )
@@ -1567,7 +1928,7 @@ export function buildIsolatedMcpHandler(
                 {
                   success: false,
                   message:
-                    'Akses ditolak: Membaca draf artikel memerlukan token MCP akun Asisten Guru Anda. Silakan hubungkan akun Anda atau sertakan token akun Anda (ag_writer_...).'
+                    'Akses ditolak: Membaca artikel memerlukan token MCP akun Asisten Guru Anda. Silakan hubungkan akun Anda atau sertakan token akun Anda (ag_writer_...).'
                 },
                 true
               )
@@ -1576,7 +1937,7 @@ export function buildIsolatedMcpHandler(
               return formatFriendlyToolResult(
                 {
                   success: false,
-                  message: 'Akses ditolak: Akun Anda tidak memiliki izin untuk mengakses naskah draf artikel.'
+                  message: 'Akses ditolak: Akun Anda tidak memiliki izin untuk mengakses naskah artikel.'
                 },
                 true
               )
@@ -1584,27 +1945,17 @@ export function buildIsolatedMcpHandler(
 
             try {
               const dbPosts = env.DB_POSTS || env.DB
-              const row = await dbPosts
-                .prepare(
-                  `SELECT id, slug, title, excerpt, content, featured_image, featured_image_alt,
-                          featured_image_caption, meta_title, meta_description, focus_keyword,
-                          secondary_keywords, seo_score, geo_score, geo_original_angle,
-                          geo_comprehensive, word_count, reading_time_minutes, author_id,
-                          category_id, category_name, category_slug, status, curation_notes,
-                          version, created_at, updated_at
-                   FROM posts
-                   WHERE id = ? OR slug = ?
-                   ORDER BY CASE WHEN author_id = ? THEN 0 ELSE 1 END
-                   LIMIT 1`
-                )
-                .bind(lookupKey, lookupKey, activeSession.user.userId)
-                .first<any>()
+              const row = await findPostForMcpByIdOrSlug(
+                dbPosts,
+                lookupKey,
+                activeSession.user.userId
+              )
 
               if (!row) {
                 return formatFriendlyToolResult(
                   {
                     success: false,
-                    message: 'Draf artikel tidak ditemukan.'
+                    message: 'Artikel tidak ditemukan.'
                   },
                   true
                 )
@@ -1615,75 +1966,173 @@ export function buildIsolatedMcpHandler(
                 return formatFriendlyToolResult(
                   {
                     success: false,
-                    message: 'Akses ditolak. Anda hanya diizinkan membaca draf artikel milik akun Anda sendiri.'
+                    message: 'Akses ditolak. Anda hanya diizinkan membaca artikel milik akun Anda sendiri.'
                   },
                   true
                 )
               }
 
               const resolvedPostId = String(row.id)
+              const isPublished = row.status === 'published'
+              const activeRev = isPublished
+                ? await getActivePostRevisionForMcp(dbPosts, resolvedPostId)
+                : null
 
-              // Ambil tag artikel
-              const tagRows = await dbPosts
-                .prepare(
-                  `SELECT t.id, t.name, t.slug
-                   FROM post_tags pt
-                   JOIN tags t ON pt.tag_id = t.id
-                   WHERE pt.post_id = ?`
-                )
-                .bind(resolvedPostId)
-                .all()
+              const workingSource = isPublished && activeRev ? activeRev : row
+
+              // Resolusi nama & slug kategori jika draf pembaruan pasca-terbit mengubah category_id
+              let resolvedCategoryName: string | null = row.category_name
+              let resolvedCategorySlug: string | null = row.category_slug
+              if (isPublished && activeRev) {
+                if (activeRev.category_id && activeRev.category_id !== row.category_id) {
+                  const catRow = await dbPosts
+                    .prepare('SELECT name, slug FROM categories WHERE id = ?')
+                    .bind(activeRev.category_id)
+                    .first<{ name: string; slug: string }>()
+                  if (catRow) {
+                    resolvedCategoryName = catRow.name
+                    resolvedCategorySlug = catRow.slug
+                  }
+                } else if (!activeRev.category_id) {
+                  resolvedCategoryName = null
+                  resolvedCategorySlug = null
+                }
+              }
+
+              // Ambil tag artikel (dari post_revisions.tag_ids jika ada revisi aktif, atau dari post_tags)
+              let resolvedTags: Array<{ id: string; name: string; slug: string }> = []
+              if (isPublished && activeRev && activeRev.tag_ids) {
+                try {
+                  const parsedTagIds = typeof activeRev.tag_ids === 'string'
+                    ? JSON.parse(activeRev.tag_ids)
+                    : activeRev.tag_ids
+                  if (Array.isArray(parsedTagIds) && parsedTagIds.length > 0) {
+                    const revTagRows = await dbPosts
+                      .prepare(
+                        'SELECT id, name, slug FROM tags WHERE id IN (SELECT value FROM json_each(?))'
+                      )
+                      .bind(JSON.stringify(parsedTagIds))
+                      .all()
+                    resolvedTags = (revTagRows.results || []).map((t: any) => ({
+                      id: t.id,
+                      name: t.name,
+                      slug: t.slug
+                    }))
+                  }
+                } catch {
+                  resolvedTags = []
+                }
+              } else {
+                const tagRows = await dbPosts
+                  .prepare(
+                    `SELECT t.id, t.name, t.slug
+                     FROM post_tags pt
+                     JOIN tags t ON pt.tag_id = t.id
+                     WHERE pt.post_id = ?`
+                  )
+                  .bind(resolvedPostId)
+                  .all()
+                resolvedTags = (tagRows.results || []).map((t: any) => ({
+                  id: t.id,
+                  name: t.name,
+                  slug: t.slug
+                }))
+              }
 
               let secondaryKeywords: string[] = []
               try {
-                if (row.secondary_keywords) {
-                  secondaryKeywords = JSON.parse(row.secondary_keywords)
+                if (workingSource.secondary_keywords) {
+                  const parsed = typeof workingSource.secondary_keywords === 'string'
+                    ? JSON.parse(workingSource.secondary_keywords)
+                    : workingSource.secondary_keywords
+                  if (Array.isArray(parsed)) secondaryKeywords = parsed.filter(Boolean)
                 }
               } catch {}
+
+              const canEditViaMcp = isPublished
+                ? !activeRev || activeRev.status === 'draft' || activeRev.status === 'revision_requested'
+                : row.status === 'draft' || row.status === 'revision'
+
+              const editMode = isPublished
+                ? canEditViaMcp
+                  ? 'post_publish_revision'
+                  : 'locked_in_review'
+                : canEditViaMcp
+                ? 'direct_draft'
+                : 'locked_in_review'
 
               return formatFriendlyToolResult({
                 success: true,
                 data: {
                   id: resolvedPostId,
                   post_id: resolvedPostId,
-                  title: row.title,
-                  slug: row.slug,
-                  excerpt: row.excerpt,
-                  content: row.content,
-                  category_id: row.category_id,
-                  category_name: row.category_name,
-                  category_slug: row.category_slug,
-                  tags: (tagRows.results || []).map((t: any) => ({
-                    id: t.id,
-                    name: t.name,
-                    slug: t.slug
-                  })),
-                  featured_image: row.featured_image,
-                  featured_image_alt: row.featured_image_alt,
-                  featured_image_caption: row.featured_image_caption,
-                  meta_title: row.meta_title,
-                  meta_description: row.meta_description,
-                  focus_keyword: row.focus_keyword,
+                  title: workingSource.title,
+                  slug: workingSource.slug,
+                  excerpt: workingSource.excerpt,
+                  content: workingSource.content,
+                  category_id: workingSource.category_id,
+                  category_name: resolvedCategoryName,
+                  category_slug: resolvedCategorySlug,
+                  tags: resolvedTags,
+                  featured_image: workingSource.featured_image,
+                  featured_image_alt: workingSource.featured_image_alt,
+                  featured_image_caption: workingSource.featured_image_caption,
+                  meta_title: workingSource.meta_title,
+                  meta_description: workingSource.meta_description,
+                  focus_keyword: workingSource.focus_keyword,
                   secondary_keywords: secondaryKeywords,
-                  has_original_angle: Boolean(row.geo_original_angle),
-                  is_comprehensive: Boolean(row.geo_comprehensive),
-                  seo_score: row.seo_score,
-                  geo_score: row.geo_score,
-                  word_count: row.word_count,
-                  reading_time_minutes: row.reading_time_minutes,
+                  has_original_angle: Boolean(workingSource.geo_original_angle),
+                  is_comprehensive: Boolean(workingSource.geo_comprehensive),
+                  seo_score: workingSource.seo_score,
+                  geo_score: workingSource.geo_score,
+                  word_count: workingSource.word_count,
+                  reading_time_minutes: workingSource.reading_time_minutes,
                   status: row.status,
-                  can_edit_via_mcp: row.status === 'draft' || row.status === 'revision',
-                  curation_notes: row.curation_notes,
-                  version: row.version,
+                  edit_mode: editMode,
+                  working_copy_source: isPublished
+                    ? activeRev
+                      ? 'post_revisions'
+                      : 'live_post'
+                    : 'posts',
+                  can_edit_via_mcp: canEditViaMcp,
+                  curation_notes: activeRev?.editor_notes || row.curation_notes || null,
+                  editor_notes: activeRev?.editor_notes || row.curation_notes || null,
+                  writer_summary: activeRev?.writer_summary || null,
+                  active_revision: activeRev
+                    ? {
+                        revision_id: activeRev.id,
+                        status: activeRev.status,
+                        initiated_by: activeRev.initiated_by,
+                        editor_notes: activeRev.editor_notes || null,
+                        writer_summary: activeRev.writer_summary || null,
+                        base_version: Number(activeRev.base_version) || 1,
+                        version: Number(activeRev.version) || 1,
+                        created_at: activeRev.created_at,
+                        updated_at: activeRev.updated_at
+                      }
+                    : null,
+                  live_article_snapshot: isPublished
+                    ? {
+                        title: row.title,
+                        slug: row.slug,
+                        seo_score: row.seo_score,
+                        geo_score: row.geo_score,
+                        word_count: row.word_count,
+                        version: row.version,
+                        published_at: row.published_at || null,
+                        updated_at: row.updated_at
+                      }
+                    : null,
+                  version: workingSource.version,
                   created_at: row.created_at,
-                  updated_at: row.updated_at
+                  updated_at: workingSource.updated_at || row.updated_at
                 }
               })
             } catch {
               return formatFriendlyToolResult(
                 {
                   success: false,
-                  message: 'Terjadi kendala saat membaca detail draf artikel.'
+                  message: 'Terjadi kendala saat membaca detail artikel.'
                 },
                 true
               )
@@ -1691,29 +2140,34 @@ export function buildIsolatedMcpHandler(
           }
         )
 
-        // Tool: Lihat Daftar Draf Artikel Milik Sendiri
+        // Tool: Lihat Daftar Artikel & Draf Pembaruan Milik Sendiri
         server.registerTool(
           'get_my_article_drafts',
           {
-            title: 'Lihat Daftar Draf Artikel Saya',
+            title: 'Lihat Daftar Artikel & Draf Pembaruan Saya',
             description:
-              'Menampilkan daftar draf artikel yang telah dibuat oleh akun penulis ini beserta ID (post_id), slug, status, skor SEO/GEO, dan catatan kurasi.',
+              'Menampilkan daftar artikel milik akun penulis ini (baik draf pra-terbit maupun artikel yang sudah tayang beserta status draf pembaruan pasca-terbit / catatan revisi dari Editor).',
             inputSchema: z.object({
-              limit: z.number().int().min(1).max(50).optional().default(15),
+              limit: z.coerce.number().int().min(1).max(50).optional().default(15),
+              status_filter: z
+                .enum(['all', 'draft', 'revision', 'pending_review', 'published', 'has_revision'])
+                .optional()
+                .default('all')
+                .describe('Filter status artikel: "all" (semua), "draft", "revision" (perlu revisi pra-terbit atau pasca-terbit), "pending_review", "published", atau "has_revision" (artikel terbit yang memiliki draf pembaruan aktif)'),
               token: z
                 .string()
                 .optional()
                 .describe('Token autentikasi MCP Asisten Guru Anda (ag_writer_...) jika belum ada di header')
             })
           },
-          async ({ limit, token }) => {
+          async ({ limit, status_filter, token }) => {
             const activeSession = await resolveActiveSession(token)
             if (!activeSession) {
               return formatFriendlyToolResult(
                 {
                   success: false,
                   message:
-                    'Akses ditolak: Melihat draf artikel memerlukan token MCP akun Asisten Guru Anda. Silakan hubungkan akun Anda atau sertakan token akun Anda (ag_writer_...).'
+                    'Akses ditolak: Melihat daftar artikel memerlukan token MCP akun Asisten Guru Anda. Silakan hubungkan akun Anda atau sertakan token akun Anda (ag_writer_...).'
                 },
                 true
               )
@@ -1730,29 +2184,122 @@ export function buildIsolatedMcpHandler(
 
             try {
               const dbPosts = env.DB_POSTS || env.DB
+              const safeLimit = Math.min(50, Math.max(1, limit || 15))
+              const filterVal = status_filter || 'all'
+
+              let sql = `SELECT id, title, slug, status, seo_score, geo_score, word_count,
+                                category_id, category_name, focus_keyword, excerpt,
+                                meta_title, meta_description, featured_image, version,
+                                curation_notes, published_at, created_at, updated_at
+                         FROM posts
+                         WHERE author_id = ?`
+              const bindParams: any[] = [activeSession.user.userId]
+
+              if (filterVal === 'draft' || filterVal === 'published') {
+                sql += ' AND status = ?'
+                bindParams.push(filterVal)
+              } else if (filterVal === 'pending_review') {
+                sql += " AND (status = 'pending_review' OR (status = 'published' AND EXISTS (SELECT 1 FROM post_revisions pr WHERE pr.post_id = posts.id AND pr.status = 'pending_review')))"
+              } else if (filterVal === 'revision') {
+                sql += " AND (status = 'revision' OR (status = 'published' AND EXISTS (SELECT 1 FROM post_revisions pr WHERE pr.post_id = posts.id AND pr.status = 'revision_requested')))"
+              } else if (filterVal === 'has_revision') {
+                sql += " AND (status = 'published' AND EXISTS (SELECT 1 FROM post_revisions pr WHERE pr.post_id = posts.id AND pr.status IN ('draft', 'pending_review', 'revision_requested')))"
+              }
+
+              sql += ' ORDER BY updated_at DESC LIMIT ?'
+              bindParams.push(safeLimit)
+
               const rows = await dbPosts
-                .prepare(
-                  `SELECT id, title, slug, status, seo_score, geo_score, word_count,
-                          category_id, category_name, focus_keyword, excerpt,
-                          meta_title, meta_description, featured_image, version,
-                          curation_notes, created_at, updated_at
-                   FROM posts
-                   WHERE author_id = ?
-                   ORDER BY updated_at DESC
-                   LIMIT ?`
-                )
-                .bind(activeSession.user.userId, Math.min(50, Math.max(1, limit || 15)))
+                .prepare(sql)
+                .bind(...bindParams)
                 .all()
 
-              const sanitizedDrafts = ((rows.results || []) as Record<string, any>[]).map((d) => ({
-                ...d,
-                post_id: d.id,
-                can_edit_via_mcp: d.status === 'draft' || d.status === 'revision',
-                title: d.title ? stripHtml(String(d.title)).slice(0, 255) : '',
-                curation_notes: d.curation_notes
+              const rawList = (rows.results || []) as Record<string, any>[]
+              const revByPost = new Map<string, any>()
+
+              if (rawList.length > 0) {
+                try {
+                  const postIds = rawList.map((r) => r.id).filter(Boolean)
+                  const revRows = await dbPosts
+                    .prepare(
+                      `SELECT id, post_id, title, slug, seo_score, geo_score, word_count,
+                              status, initiated_by, requested_by, writer_summary, editor_notes,
+                              version, updated_at
+                       FROM post_revisions
+                       WHERE post_id IN (SELECT value FROM json_each(?))
+                         AND status IN ('draft', 'pending_review', 'revision_requested')
+                       ORDER BY updated_at DESC`
+                    )
+                    .bind(JSON.stringify(postIds))
+                    .all<any>()
+
+                  for (const rev of revRows.results || []) {
+                    if (!revByPost.has(rev.post_id)) {
+                      revByPost.set(rev.post_id, rev)
+                    }
+                  }
+                } catch {
+                  // Graceful fallback jika tabel post_revisions belum tersedia
+                }
+              }
+
+              const sanitizedDrafts = rawList.map((d) => {
+                const rev = revByPost.get(d.id)
+                const isPublished = d.status === 'published'
+                const canEditViaMcp = isPublished
+                  ? !rev || rev.status === 'draft' || rev.status === 'revision_requested'
+                  : d.status === 'draft' || d.status === 'revision'
+
+                const editMode = isPublished
+                  ? canEditViaMcp
+                    ? 'post_publish_revision'
+                    : 'locked_in_review'
+                  : canEditViaMcp
+                  ? 'direct_draft'
+                  : 'locked_in_review'
+
+                const cleanPostNotes = d.curation_notes
                   ? stripHtml(String(d.curation_notes)).slice(0, 500)
                   : null
-              }))
+                const cleanRevNotes = rev?.editor_notes
+                  ? stripHtml(String(rev.editor_notes)).slice(0, 500)
+                  : null
+                const cleanRevSummary = rev?.writer_summary
+                  ? stripHtml(String(rev.writer_summary)).slice(0, 500)
+                  : null
+
+                return {
+                  ...d,
+                  post_id: d.id,
+                  can_edit_via_mcp: canEditViaMcp,
+                  edit_mode: editMode,
+                  title: d.title ? stripHtml(String(d.title)).slice(0, 255) : '',
+                  curation_notes: cleanRevNotes || cleanPostNotes,
+                  has_active_revision: Boolean(rev),
+                  active_revision_id: rev?.id || null,
+                  active_revision_status: rev?.status || null,
+                  active_revision_initiated_by: rev?.initiated_by || null,
+                  active_revision_notes: cleanRevNotes,
+                  active_revision_summary: cleanRevSummary,
+                  active_revision_updated_at: rev?.updated_at || null,
+                  active_revision: rev
+                    ? {
+                        revision_id: rev.id,
+                        status: rev.status,
+                        initiated_by: rev.initiated_by,
+                        title: rev.title ? stripHtml(String(rev.title)).slice(0, 255) : '',
+                        slug: rev.slug,
+                        seo_score: rev.seo_score,
+                        geo_score: rev.geo_score,
+                        word_count: rev.word_count,
+                        editor_notes: cleanRevNotes,
+                        writer_summary: cleanRevSummary,
+                        version: rev.version,
+                        updated_at: rev.updated_at
+                      }
+                    : null
+                }
+              })
 
               return formatFriendlyToolResult({
                 success: true,
@@ -1763,7 +2310,7 @@ export function buildIsolatedMcpHandler(
               return formatFriendlyToolResult(
                 {
                   success: false,
-                  message: 'Gagal memuat daftar draf artikel Anda.'
+                  message: 'Gagal memuat daftar artikel Anda.'
                 },
                 true
               )
@@ -3264,17 +3811,16 @@ export function buildIsolatedMcpHandler(
         'asisten-guru.id',
         'seo.asisten-guru.id',
         'mitra.asisten-guru.id',
+        'asisten-guru.my.id',
+        'cms.asisten-guru.my.id',
+        'mitra.asisten-guru.my.id',
         'claude.ai',
-        'www.claude.ai',
         'chatgpt.com',
         'chat.openai.com',
         'platform.openai.com',
         'localhost',
         '127.0.0.1',
-        '[::1]',
-        'claude://*',
-        'chatgpt://*',
-        'openai://*'
+        '[::1]'
       ],
       allowedHostnames: [
         'cms.asisten-guru.my.id',

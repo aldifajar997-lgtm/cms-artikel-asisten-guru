@@ -260,8 +260,8 @@ export function calculateSEOAnalysis(
     });
   }
 
-  // 8. Tautan Internal (Internal Links) (10 Poin) — Modern Internal Linking!
-  const internalLinksRegex = /<a\s+(?:[^>]*?\s+)?href=(["'])(?:\/|http[s]?:\/\/(?:www\.)?asisten-guru\.id)[^"']*\1/gi;
+  // 8. Tautan Internal (Internal Links) (10 Poin) — Modern Internal Linking (Tanpa skema www)
+  const internalLinksRegex = /<a\s+(?:[^>]*?\s+)?href=(["'])(?:\/(?!\/)|https?:\/\/(?:asisten-guru\.id|seo\.asisten-guru\.id|mitra\.asisten-guru\.id)(?:\/|(?=\1)))[^"']*\1/gi;
   const internalLinksMatch = safeContent.match(internalLinksRegex) || [];
   const internalLinksCount = internalLinksMatch.length;
   if (internalLinksCount >= 2) {

@@ -106,8 +106,8 @@ seo.get('/sitemap.xml', async (c) => {
 // --- SUB-SITEMAP: Posts (paginated) ---
 seo.get('/sitemap-posts-*', async (c) => {
   const path = c.req.path
-  // Ekstrak angka dari /sitemap-posts-1.xml
-  const match = path.match(/sitemap-posts-(\d+)\.xml/)
+  // Ekstrak angka dari /sitemap-posts-1.xml (di-anchor ketat tanpa celah karakter tambahan)
+  const match = path.match(/^\/sitemap-posts-(\d+)\.xml$/)
   if (!match) {
     return c.text('Not found', 404)
   }
@@ -155,7 +155,7 @@ seo.get('/sitemap-posts-*', async (c) => {
 // --- SUB-SITEMAP: Products (paginated) ---
 seo.get('/sitemap-products-*', async (c) => {
   const path = c.req.path
-  const match = path.match(/sitemap-products-(\d+)\.xml/)
+  const match = path.match(/^\/sitemap-products-(\d+)\.xml$/)
   if (!match) {
     return c.text('Not found', 404)
   }
@@ -353,14 +353,14 @@ seo.get('/sitemap-authors.xml', async (c) => {
   }
 })
 
-// --- ROBOTS.TXT: Pembeda Antara Domain Resmi dan Origin Internal *.my.id ---
+// --- ROBOTS.TXT: Pembeda Antara Domain Resmi dan Origin Internal *.asisten-guru.my.id ---
 seo.get('/robots.txt', (c) => {
-  const host = (c.req.header('host') || '').toLowerCase()
+  const host = (c.req.header('host') || '').split(':')[0].toLowerCase()
   const isInternalFetch = c.req.header('x-from-hub') === 'true' || c.req.query('scope') === 'hub'
   
-  // Proteksi Backend: Jika robots.txt diakses via domain origin *.my.id (bukan internal call dari Hub):
+  // Proteksi Backend: Jika robots.txt diakses via domain origin *.asisten-guru.my.id (bukan internal call dari Hub):
   // Izinkan perayapan media publik (/api/media/ dan /cdn-cgi/image/) untuk Googlebot, Googlebot-Image, dsb., tapi blokir rute API/admin lainnya
-  if (host.includes('.my.id') && !isInternalFetch) {
+  if ((host === 'asisten-guru.my.id' || host.endsWith('.asisten-guru.my.id')) && !isInternalFetch) {
     const mediaAllowedRobots = `User-agent: *
 Allow: /api/media/
 Allow: /cdn-cgi/image/

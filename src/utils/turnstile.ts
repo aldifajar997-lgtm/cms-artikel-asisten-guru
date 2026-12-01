@@ -1,3 +1,14 @@
+const ALLOWED_TURNSTILE_HOSTS = new Set([
+  'asisten-guru.id',
+  'seo.asisten-guru.id',
+  'mitra.asisten-guru.id',
+  'asisten-guru.my.id',
+  'cms.asisten-guru.my.id',
+  'mitra.asisten-guru.my.id',
+  'localhost',
+  '127.0.0.1'
+]);
+
 export async function verifyTurnstile(
   token: string,
   secret: string,
@@ -8,8 +19,8 @@ export async function verifyTurnstile(
   const expectedHostnames = new Set(
     (expectedHostnamesString || "")
       .split(",")
-      .map((hostname) => hostname.trim())
-      .filter(Boolean)
+      .map((hostname) => hostname.trim().toLowerCase())
+      .filter((hostname) => Boolean(hostname) && !hostname.includes("*") && ALLOWED_TURNSTILE_HOSTS.has(hostname))
   );
 
   if (
